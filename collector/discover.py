@@ -13,7 +13,7 @@ PROMPT_TEMPLATE = """你是"个人 skill 进化平台"的事故分析员。下�
 - is_defect（bool）：问题源于 skill 的产出或行为（写错文档、过度扩写、放错位置、忽略要求等），而不是用户在提出一个全新需求。
 - severity："severe"（用户用了骂人/强烈不满词）或 "normal"。
 - summary（一句话，中文）：这是什么问题。
-- anchors：错误产出所在的文件与行号（从"涉事文件"和模型回应中推断；file 尽量给相对产物根的路径，推断不出就给空数组）。
+- anchors：错误产出所在的文件与行号——**行号从【产物文件内容】的行号前缀里数**，内容里没有的不要编。
 - verdict_quotes：用户原话中最能代表最终裁决的句子（1~3 条，必须逐字摘自用户原话，不许改写）。
 
 【材料】
@@ -26,6 +26,8 @@ PROMPT_TEMPLATE = """你是"个人 skill 进化平台"的事故分析员。下�
 涉事文件（对话中被读取/搜索的路径）：
 {files}
 
+{file_contents}
+
 选项问答（如有）：
 {asks}
 
@@ -36,15 +38,22 @@ PROMPT_TEMPLATE = """你是"个人 skill 进化平台"的事故分析员。下�
 def render_prompt(packet: dict) -> str:
     replies = "\n---\n".join(packet.get("replies") or []) or "（无回应记录）"
     files = "\n".join(packet.get("files") or []) or "（无）"
+    fc = packet.get("file_contents") or []
+    if fc:
+        body = "\n\n".join(f"### {x['path']}\n{x['content']}" for x in fc)
+        files_section = f"【产物文件内容（带行号 `N|`，截选；anchors 的行号以此为准）】\n{body}"
+    else:
+        files_section = "【产物文件内容】\n（快照中未找到相关产物文件）"
     asks = "\n".join(
         json.dumps(a.get("payload", {}), ensure_ascii=False) for a in packet.get("asks") or []
     ) or "（无）"
     return PROMPT_TEMPLATE.format(severity=packet.get("severity", "normal"),
                                   text=packet.get("text", ""), replies=replies,
-                                  files=files, asks=asks)
+                                  files=files, file_contents=files_section, asks=asks)
 
 
-def collect_packets(events: List[dict], session_path: Path) -> List[dict]:
+def collect_packets(events: List[dict], session_path: Path,
+                    artifacts_root: Path = None, project: str = None) -> List[dict]:
     typed_lines = sorted(e["payload"].get("line_no", 0) for e in events
                          if e["kind"] == "user.typed")
     corrections = [e for e in events if e["kind"] == "user.correction"]
@@ -53,6 +62,10 @@ def collect_packets(events: List[dict], session_path: Path) -> List[dict]:
         ln = corr["payload"]["line_no"]
         nxt = next((t for t in typed_lines if t > ln), None)
         raw_windows[ln] = _scan_window(session_path, ln, nxt)
+
+    file_contents = (_phase_outputs(session_path, artifacts_root,
+                                    project or session_path.parent.name)
+                     if artifacts_root is not None else [])
 
     packets = []
     for corr in corrections:
@@ -64,8 +77,43 @@ def collect_packets(events: List[dict], session_path: Path) -> List[dict]:
         h = hashlib.md5(f"{corr['session_id']}\0{ln}\0{p['text']}".encode("utf-8")).hexdigest()
         packets.append({"hash": h, "session_id": corr["session_id"], "line_no": ln,
                         "ts": corr.get("ts"), "severity": p["severity"], "text": p["text"],
-                        "replies": replies, "files": files, "asks": asks})
+                        "replies": replies, "files": files, "asks": asks,
+                        "file_contents": file_contents})
     return packets
+
+
+def _phase_outputs(session_path: Path, artifacts_root: Path, project: str, *,
+                   max_files: int = 8, max_lines: int = 200) -> List[dict]:
+    """种子会话触碰过的 .pev 阶段 → 快照里该阶段 output/ 的文档（带行号截选）。
+
+    错误产出常是脚本渲染出来的（会话从没 Read 过），只有把 output 文档内容给到，
+    LLM 才指得出真实行号。"""
+    from collector.stitch import pev_key
+    keys = set()
+    for line in session_path.open():
+        k = pev_key(line)
+        if k:
+            keys.add(k)
+    root = Path(artifacts_root) / project
+    if not root.is_dir():
+        return []
+    picked: List[Path] = []
+    for key in sorted(keys):
+        phase_dir = root / key
+        if not phase_dir.is_dir():
+            continue
+        for f in sorted(phase_dir.rglob("output/**/*.md")):
+            if f not in picked:
+                picked.append(f)
+    out = []
+    for f in picked[:max_files]:
+        try:
+            rows = f.read_text(encoding="utf-8", errors="replace").splitlines()[:max_lines]
+        except OSError:
+            continue
+        content = "\n".join(f"{i}|{row}" for i, row in enumerate(rows, 1))
+        out.append({"path": str(f.relative_to(root)), "content": content})
+    return out
 
 
 def _scan_window(session_path: Path, start_line: int, end_line) -> tuple:

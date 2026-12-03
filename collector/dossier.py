@@ -191,7 +191,7 @@ def _write_scenario(case_dir, quotes) -> None:
 def _maybe_notify_severe(proposal, case_id, out_root) -> None:
     resp = proposal.get("response") or {}
     if resp.get("severity") == "severe" or proposal.get("severity") == "severe":
-        notices = out_root.parent.parent / "notices"
+        notices = out_root.parent / "notices"     # out_root=<data>/cases → <data>/notices
         notices.mkdir(parents=True, exist_ok=True)
         with (notices / "severe.md").open("a") as f:
             f.write(f"- {datetime.now().isoformat(timespec='seconds')} {case_id} "

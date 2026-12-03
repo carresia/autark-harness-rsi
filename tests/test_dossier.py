@@ -54,3 +54,13 @@ def test_anchor_out_of_range_noted(tmp_path):
                      _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
                      tmp_path / "cases")
     assert "锚点越界" in (out / "behavior.md").read_text(encoding="utf-8")
+
+def test_severe_notice_written_under_data(tmp_path):
+    prop = _proposal(["不需要过度防御！！"])
+    prop["severity"] = "severe"
+    prop["response"]["severity"] = "severe"
+    out_root = tmp_path / "data" / "cases"                     # 模拟 .data/cases
+    build_case(prop, "case-sev", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
+               _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"}, out_root)
+    notice = tmp_path / "data" / "notices" / "severe.md"       # 必须落 .data/notices
+    assert notice.is_file() and "case-sev" in notice.read_text(encoding="utf-8")

@@ -142,7 +142,9 @@ def _distill(args) -> int:
     packets, llm_calls, cache_hits = [], 0, 0
     for proj_dir in proj_dirs:
         for f in sorted(proj_dir.glob("*.jsonl")):
-            packets.extend(collect_packets(load_events(conn, session_id=f.stem), f))
+            packets.extend(collect_packets(load_events(conn, session_id=f.stem), f,
+                                           artifacts_root=data_dir / "artifacts",
+                                           project=proj_dir.name))
     for pkt in packets:
         if cache.get(pkt["hash"]) is not None:
             cache_hits += 1

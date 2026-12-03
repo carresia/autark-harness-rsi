@@ -69,3 +69,24 @@ def test_judge_respects_daily_token_limit(tmp_path):
     assert c.calls == 0                                          # 一律不再调用
     assert [p["established"] for p in props] == [False, False]
     assert "token" in str(props[0]["response"]) and "限额" in str(props[0]["response"])
+
+def test_collect_packets_feeds_phase_outputs(tmp_path):
+    # 会话提到 module 阶段路径；快照里有该阶段 output 文档 → 包内应带行号化内容
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
+    add_assistant(p, [{"type": "text", "text": "你说得对"}])
+    with p.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "timestamp": "2026-11-28T11:01:00.000Z",
+                            "message": {"role": "assistant", "content": [
+                                {"type": "text", "text": "见 .pev/r1/module/output/M1/m.md"}]}},
+                           ensure_ascii=False) + "\n")
+    art = tmp_path / "art" / "proj-a"
+    doc = art / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("第1行\n第2行 错误产出\n第3行\n", encoding="utf-8")
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a")
+    assert len(pkts) == 1
+    fc = {x["path"]: x["content"] for x in pkts[0]["file_contents"]}
+    assert ".pev/r1/module/output/M1/m.md" in fc
+    assert "2|" in fc[".pev/r1/module/output/M1/m.md"]      # 带行号
