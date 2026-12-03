@@ -54,3 +54,57 @@ def test_text_block_content_joined(tmp_path):
                                                         {"type": "text", "text": "第二段"}]}})
     typed = [e for e in parse_session_file(p) if e["kind"] == "user.typed"]
     assert typed[0]["payload"]["text"] == "第一段\n第二段"
+
+
+# ---- Task 2: 用户信号 ----
+from conftest import add_user_tool_result
+
+D4_INPUT = {"questions": [{"header": "旧请求识别", "multiSelect": False,
+    "question": "硬删除后，采用哪种方式识别并拒绝旧保存请求？",
+    "options": [{"label": "仅保留请求键 (Recommended)"}, {"label": "完全不保留记录"},
+                {"label": "使用全局保存代际"}]}]}
+D4_ANSWER = ("你把最近删除/保存的内容的md5作为一条键放在缓存中10分钟，如果10分钟内，"
+             "同一条键有相同的操作，则不处理，这保证了幂等性。\n"
+             "删除后旧保存请求若再次到达，可能被当作新保存 - 我接受这样的代价(我之前想的简单了)。")
+D4_RESULT = ('The user answered: "硬删除后，采用哪种方式识别并拒绝旧保存请求？"="' + D4_ANSWER +
+             '". Read the answers carefully.')
+
+def _ask_pair(p, tool_input, result, tool_id="tool-x1"):
+    add_assistant(p, [{"type": "tool_use", "id": tool_id, "name": "AskUserQuestion",
+                       "input": tool_input}])
+    add_user_tool_result(p, tool_id, result)
+
+def test_ask_answer_free_input_verbatim(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    _ask_pair(p, D4_INPUT, D4_RESULT)
+    ask = [e for e in parse_session_file(p) if e["kind"] == "user.ask_answer"][0]
+    q = "硬删除后，采用哪种方式识别并拒绝旧保存请求？"
+    assert ask["payload"]["answers"][q] == D4_ANSWER                    # 逐字，含换行
+    assert ask["payload"]["free_input"][q] is True                      # 3 选项全拒
+    assert ask["payload"]["questions"][0]["options"] == [
+        "仅保留请求键 (Recommended)", "完全不保留记录", "使用全局保存代际"]
+
+def test_ask_answer_option_pick(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    _ask_pair(p, D4_INPUT,
+              'Your questions have been answered: "硬删除后，采用哪种方式识别并拒绝旧保存请求？"='
+              '"仅保留请求键 (Recommended)". You can now continue.', tool_id="tool-x2")
+    ask = [e for e in parse_session_file(p) if e["kind"] == "user.ask_answer"][0]
+    q = "硬删除后，采用哪种方式识别并拒绝旧保存请求？"
+    assert ask["payload"]["free_input"][q] is False
+
+D3_TEXT = ("如果硬删除，就需要删除所有元数据，不需要过度防御。不要：硬删除后仍保留少量非内容元数据，"
+           "用于防止旧请求重新保存和 AI 晚到结果复活。这种功能，这会增加服务的复杂度！！")
+
+def test_correction_severity_and_acceptance(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "你记录字节干啥？？愚蠢！！", ts="2026-11-28T11:30:00.000Z", line_uuid="stupid-1")
+    add_user_typed(p, D3_TEXT, line_uuid="d3-1")
+    add_user_typed(p, "什么叫“AI晚到结果复活”？？", ts="2026-11-28T12:00:00.000Z", line_uuid="q-1")
+    add_user_typed(p, "done，继续独立评审", ts="2026-11-28T13:00:00.000Z", line_uuid="ok-1")
+    add_user_typed(p, "很好，这样比较好", ts="2026-11-28T14:00:00.000Z", line_uuid="good-1")
+    evs = parse_session_file(p)
+    corr = {e["dedupe_key"]: e["payload"]["severity"] for e in evs if e["kind"] == "user.correction"}
+    assert corr == {"stupid-1": "severe", "d3-1": "high", "q-1": "normal"}
+    acc = [e["dedupe_key"] for e in evs if e["kind"] == "user.acceptance"]
+    assert acc == ["ok-1", "good-1"]

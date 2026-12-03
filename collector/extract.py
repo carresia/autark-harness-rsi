@@ -9,6 +9,41 @@ from collector.scope import skill_name_from_injection
 RELEASE_RE = re.compile(r"pev-skill-release:\s*([\w.-]+)")
 INJECTION_MARK = "Base directory for this skill"
 
+SEVERE_WORDS = ["愚蠢", "傻逼", "离谱", "荒谬"]
+HIGH_WORDS = ["错误", "不需要", "不要", "不许", "必须", "不行", "！！"]
+NORMAL_WORDS = ["为什么", "为啥", "啥", "什么", "怎么", "？", "?"]
+ACCEPTANCE_WORDS = ["done", "确认交付", "收货", "验收通过", "很好", "做得好", "做的好", "比较好", "不错"]
+
+ANSWER_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"')
+
+
+def correction_tier(text: str) -> Optional[str]:
+    """severe > high > normal 依序判；无命中 → None。"""
+    if any(w in text for w in SEVERE_WORDS):
+        return "severe"
+    if any(w in text for w in HIGH_WORDS):
+        return "high"
+    if any(w in text for w in NORMAL_WORDS):
+        return "normal"
+    return None
+
+
+def is_acceptance(text: str) -> bool:
+    lowered = text.lower()
+    return any(w in lowered for w in ACCEPTANCE_WORDS)
+
+
+def _parse_answers(raw_result: str, questions: List[dict]) -> tuple:
+    """从结果文本解析 问→答 映射与自由输入标记；按问句文本对位，对不上按序号。"""
+    answers, free_input = {}, {}
+    labels = {q["question"]: [o for o in q["options"]] for q in questions}
+    pairs = ANSWER_PAIR_RE.findall(raw_result or "")
+    for idx, (q_text, a_text) in enumerate(pairs):
+        q = q_text if q_text in labels else (questions[idx]["question"] if idx < len(questions) else q_text)
+        answers[q] = a_text
+        free_input[q] = bool(labels.get(q)) and a_text not in labels[q]
+    return answers, free_input
+
 
 def _line_text(content) -> Optional[str]:
     """user 行内容 → 纯文本：str 原样；list 取 text 块拼接；其余 None。"""
@@ -27,6 +62,13 @@ def parse_session_file(path: Path) -> List[dict]:
     session_id = path.stem
     start_payload: dict = {}
     got_cli_version = got_model = False
+    pending_asks: dict = {}          # tool_use_id -> questions
+
+    def _blocks(content):
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict):
+                    yield b
 
     with path.open() as fh:
         for line_no, line in enumerate(fh, 1):
@@ -53,6 +95,19 @@ def parse_session_file(path: Path) -> List[dict]:
             if ts is not None and "first_ts" not in start_payload:
                 start_payload["first_ts"] = ts
 
+            if o.get("type") == "assistant":
+                for b in _blocks(o.get("message", {}).get("content")):
+                    if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                        qs = []
+                        for q in b.get("input", {}).get("questions", []):
+                            qs.append({
+                                "question": q.get("question", ""),
+                                "header": q.get("header", ""),
+                                "options": [opt.get("label", "") for opt in q.get("options", [])],
+                            })
+                        pending_asks[b.get("id")] = qs
+                continue
+
             if o.get("type") != "user":
                 continue
 
@@ -60,6 +115,20 @@ def parse_session_file(path: Path) -> List[dict]:
             text = _line_text(content)
             is_meta = bool(o.get("isMeta"))
             origin_kind = (o.get("origin") or {}).get("kind")
+
+            for b in _blocks(content):
+                if b.get("type") == "tool_result" and b.get("tool_use_id") in pending_asks:
+                    qs = pending_asks.pop(b.get("tool_use_id"))
+                    raw = b.get("content", "")
+                    if isinstance(raw, list):
+                        raw = "\n".join(x.get("text", "") for x in raw if isinstance(x, dict))
+                    answers, free_input = _parse_answers(raw, qs)
+                    events.append({
+                        "kind": "user.ask_answer", "session_id": session_id, "ts": ts,
+                        "dedupe_key": b.get("tool_use_id"),
+                        "payload": {"questions": qs, "answers": answers,
+                                    "free_input": free_input, "raw_result": raw},
+                    })
 
             if is_meta and text and INJECTION_MARK in text:
                 m = RELEASE_RE.search(text)
@@ -77,11 +146,25 @@ def parse_session_file(path: Path) -> List[dict]:
 
             if (origin_kind == "human" and not is_meta and text
                     and not text.startswith("<command-name>")):
+                dedupe_key = o.get("uuid") or f"typed-L{line_no}"
                 events.append({
                     "kind": "user.typed", "session_id": session_id, "ts": ts,
-                    "dedupe_key": o.get("uuid") or f"typed-L{line_no}",
+                    "dedupe_key": dedupe_key,
                     "payload": {"text": text, "line_no": line_no},
                 })
+                tier = correction_tier(text)
+                if tier is not None:
+                    events.append({
+                        "kind": "user.correction", "session_id": session_id, "ts": ts,
+                        "dedupe_key": dedupe_key,
+                        "payload": {"text": text, "severity": tier, "line_no": line_no},
+                    })
+                if is_acceptance(text):
+                    events.append({
+                        "kind": "user.acceptance", "session_id": session_id, "ts": ts,
+                        "dedupe_key": dedupe_key,
+                        "payload": {"text": text, "line_no": line_no},
+                    })
 
     events.insert(0, {
         "kind": "session.start", "session_id": session_id, "ts": start_payload.get("first_ts"),
