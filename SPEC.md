@@ -97,9 +97,17 @@
 | FR-D6 | **跨会话拼接**：按可靠性三级信号（CON-6）把相关会话串成一案 | 附录 C |
 
 **P1 验收**：
-- [ ] d3、d4 两份卷宗**纯粹从归档重建**（不依赖客户仓线上状态），含纠偏原话（逐字）、错误产出锚点（`M1/module-design.md:53`、`M3/module-design.md:57`）、裁决
-- [ ] d4 卷宗中的 AskUserQuestion 三元组完整：拒绝全部 3 选项 + 自由输入 MD5+10分钟缓存（transcript line 862/864）
-- [ ] 审计会话（`d2ce7a04`）通过信号①（显式引用 session ID）与事故会话拼接同案
+- [x] d3、d4 卷宗**零人工输入自动发现立案**并纯粹从归档重建：纠偏原话逐字在卷（13d2408b L696/699/857）；错误产出锚点 `M1/module-design.md:53`（3 案）与 `M3/module-design.md:57`（4 案）被精确锚定且行内容可核对（d3 家族锚点分布在两档卷宗：事故/质询会话各案）
+- [x] d4 卷宗中的 AskUserQuestion 三元组完整：拒绝全部 3 选项 + 自由输入 MD5+10分钟缓存（transcript L862/863），"自由输入"标注在卷
+- [x] 审计会话（`d2ce7a04`）与质询会话（`ed3b3db5`）均与事故会话拼接同案（12 案 discovery 在案）；愤怒档（"愚蠢"）进卷宗，severe 通知落 `.data/notices/severe.md`；重复执行事件新增 0、LLM 调用 0（缓存全命中）、卷宗字节不变
+
+**P1 实施修正（2026-12-03 用户拍板，实证驱动）**：
+1. **案源全自动发现**：纠偏/愤怒三档捞取（severe=愚蠢/傻逼/离谱/荒谬）→ 上下文包（模型回应 + 窗口 Read/Grep 文件 + **种子会话触碰阶段的快照产出文档，按提及频次排序、跨档回落、带行号截选**）→ LLM 判断 `acknowledged ∧ is_defect` 即立案（18/27 立案）。LLM 结果缓存 `.data/analysis-cache.jsonl`（重跑幂等零调用）；**引文防幻觉**：verdict_quotes 逐字校验，不在归档原文即丢弃并记录
+2. **NFR-4 放宽**：为优化 skill 的分析内容允许发用户配置的模型（用户拍板"都可以先发给模型"）；配置在仓库根 `config.yaml`（gitignore、key 自填；模板 `config.example.yaml`），含 `model` 与 `daily_token_limit`（默认 500 万 token/日，输入+输出，取自 API 响应 usage；缓存命中不消耗；计数落 `.data/llm-usage.json`）
+3. **人审取消**：非严重不过目；severe 案通知（P1 落本地 notices，飞书卡片仿 agent-autoloop 另立后续任务）
+4. **正向反馈全量收**（很好/做的好/比较好/不错/done 等）——P2 黄金基线题原料；实测 16 会话仅 2 条（"done"×2），无夸赞不硬写
+5. **拼接 OR 规则**：提编号（①）或同批文档（③ 键=轮次/阶段，伪键过滤）任一命中即同案（实测审计 0 处引用事故 ID，原验收框 3 的信号①链不存在）
+6. **缓做项**（无真实案例，铁律三）：waiver.recorded（快照零实例）、CON-6 信号②、SKILL.md 产物定位（卡内 artifacts 已覆盖）、patch diff/五门禁布尔保真升级、subagents 解析；discovery 落卷宗不进 sqlite（10 类入库）
 
 ### 3.3 P2 出题出改法（第 4 步）
 
