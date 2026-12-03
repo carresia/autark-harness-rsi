@@ -1,0 +1,13 @@
+# skill-rsi
+
+个人的 skill 进化平台：把日常使用中的用户纠偏变成考题，用"沙箱重考 + 三档建议书"数据驱动地进化 Claude Code skills。
+
+独立仓库，不依附任何被进化的 skill 项目（铁律一）——pev-skills 是第一个客户。
+
+- **计划书（唯一实施依据，大白话版）**：[PLAN.md](PLAN.md)
+- 首个进化对象卡：[targets/module-design.yaml](targets/module-design.yaml)
+- 运行数据在 `.data/`（gitignore，按工作目录/项目分档）
+
+用法一句话：填对象卡 → 随时唤醒收集日志 → 整理成案例 → 出改法出考题 → 沙箱重考出建议书，人拍板才部署。
+
+当前状态：P0（收集器）待开工，见 PLAN.md §4 分期路线。
