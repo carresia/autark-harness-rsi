@@ -105,7 +105,7 @@ def _seed(data_dir, cfg=True):
     (art / "01-artifact.json").write_text(_json.dumps({"decisions": []}))
     if cfg:
         (data_dir.parent / "config.yaml").write_text(
-            "llm:\n  api_key: test-key\n  model: deepseek-chat\n  daily_call_limit: 50\n")
+            "llm:\n  api_key: test-key\n  model: deepseek-chat\n  daily_token_limit: 5000000\n")
 
 def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
     targets, data, cfg_file = tmp_path / "t", tmp_path / "d", tmp_path / "config.yaml"
@@ -120,7 +120,7 @@ def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
                "--data-dir", str(data), "--config", str(cfg_file)])
     out = capsys.readouterr().out
     assert rc == 0 and "立案 1" in out and "LLM 调用 1 次" in out
-    assert "当日已用 1/50" in out
+    assert "当日已用 0/5000000" in out
     cases_dir = data / "cases" / "proj-a"
     (case_dir,) = list(cases_dir.iterdir())
     assert sorted(x.name for x in case_dir.iterdir()) == [

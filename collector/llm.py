@@ -23,7 +23,7 @@ class LLMConfig:
     api_key: str
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
-    daily_call_limit: int = 100      # 每天最多调用次数；缓存命中不计入
+    daily_token_limit: int = 5_000_000   # 每日 token 上限（输入+输出合计）；缓存命中不计入
 
 
 def load_llm_config(config_path: Path) -> Optional[LLMConfig]:
@@ -44,36 +44,48 @@ def load_llm_config(config_path: Path) -> Optional[LLMConfig]:
     return LLMConfig(api_key=api_key,
                      base_url=str(llm.get("base_url", "https://api.deepseek.com")),
                      model=str(llm.get("model", "deepseek-chat")),
-                     daily_call_limit=int(llm.get("daily_call_limit", 100)))
+                     daily_token_limit=int(llm.get("daily_token_limit", 5_000_000)))
 
 
 class UsageTracker:
-    """当日调用计数，落 .data/llm-usage.json（运行数据归 .data/）。"""
+    """当日 token 计数（输入+输出合计），落 .data/llm-usage.json（运行数据归 .data/）。"""
 
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "llm-usage.json"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.today = datetime.now().strftime("%Y-%m-%d")
-        self._count = 0
+        self._tokens = 0
         if self.path.is_file():
             try:
                 row = json.loads(self.path.read_text())
                 if row.get("date") == self.today:
-                    self._count = int(row.get("calls", 0))
+                    self._tokens = int(row.get("tokens", 0))
             except (json.JSONDecodeError, OSError, ValueError):
                 pass
 
-    def calls_today(self) -> int:
-        return self._count
+    def tokens_today(self) -> int:
+        return self._tokens
 
-    def record_call(self) -> None:
-        self._count += 1
-        self.path.write_text(json.dumps({"date": self.today, "calls": self._count}))
+    def record_tokens(self, n: int) -> None:
+        self._tokens += int(n)
+        self.path.write_text(json.dumps({"date": self.today, "tokens": self._tokens}))
+
+
+def extract_usage(data: dict) -> int:
+    """从 chat/completions 响应取 total_tokens；无 usage 字段按 0（调用失败的请求本就不计数）。"""
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        try:
+            return int(usage.get("total_tokens", 0))
+        except (TypeError, ValueError):
+            return 0
+    return 0
 
 
 class DeepSeekClient:
-    def __init__(self, config: LLMConfig):
+    def __init__(self, config: LLMConfig, usage: Optional[UsageTracker] = None):
         self.config = config
+        self.usage = usage
 
     def chat(self, messages: List[dict]) -> str:
         body = json.dumps({"model": self.config.model, "messages": messages},
@@ -89,6 +101,8 @@ class DeepSeekClient:
             raise LLMError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from e
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
             raise LLMError(f"网络/响应错误: {e}") from e
+        if self.usage is not None:
+            self.usage.record_tokens(extract_usage(data))
         try:
             return data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:

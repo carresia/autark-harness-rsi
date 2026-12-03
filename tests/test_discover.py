@@ -52,7 +52,7 @@ def test_judge_established_filter(tmp_path):
     props = judge_packets(packets, Router(), AnalysisCache(tmp_path))
     assert [p["established"] for p in props] == [True, False]
 
-def test_judge_respects_daily_limit(tmp_path):
+def test_judge_respects_daily_token_limit(tmp_path):
     from collector.llm import UsageTracker
     packets = [{"hash": "q1", "session_id": "s1", "severity": "high", "text": "a"},
                {"hash": "q2", "session_id": "s1", "severity": "high", "text": "b"}]
@@ -63,8 +63,9 @@ def test_judge_respects_daily_limit(tmp_path):
             return OK_JSON
     c = C()
     usage = UsageTracker(tmp_path)
-    props = judge_packets(packets, c, AnalysisCache(tmp_path), usage=usage, limit=1)
-    assert c.calls == 1                                          # 第二包不再调用
-    assert [p["established"] for p in props] == [True, False]
-    assert "限额" in str(props[1]["response"])
-    assert usage.calls_today() == 1
+    usage.record_tokens(5_000_000)                              # 已达当日上限
+    props = judge_packets(packets, c, AnalysisCache(tmp_path),
+                          usage=usage, token_limit=5_000_000)
+    assert c.calls == 0                                          # 一律不再调用
+    assert [p["established"] for p in props] == [False, False]
+    assert "token" in str(props[0]["response"]) and "限额" in str(props[0]["response"])

@@ -110,8 +110,9 @@ def _distill(args) -> int:
         print("rsi: 错误: 未配置 LLM——填好 config.yaml（模板 config.example.yaml）"
               "或设环境变量 DEEPSEEK_API_KEY；自动发现需要它", file=sys.stderr)
         return 1
+    usage = UsageTracker(data_dir)
     try:
-        client = DeepSeekClient(config)
+        client = DeepSeekClient(config, usage=usage)
     except LLMError as e:
         print(f"rsi: 错误: {e}", file=sys.stderr)
         return 1
@@ -147,9 +148,8 @@ def _distill(args) -> int:
             cache_hits += 1
         else:
             llm_calls += 1
-    usage = UsageTracker(data_dir)
     proposals = judge_packets(packets, client, cache,
-                              usage=usage, limit=config.daily_call_limit)
+                              usage=usage, token_limit=config.daily_token_limit)
 
     fingerprint_cache = {}
     established = [p for p in proposals if p["established"]]
@@ -178,7 +178,7 @@ def _distill(args) -> int:
         print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")
 
     print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次（缓存命中 {cache_hits}；"
-          f"当日已用 {usage.calls_today()}/{config.daily_call_limit}）")
+          f"当日已用 {usage.tokens_today()}/{config.daily_token_limit} token）")
     print(f"立案 {len(established)}（新建 {built}）")
     notices = data_dir / "notices" / "severe.md"
     if notices.is_file():

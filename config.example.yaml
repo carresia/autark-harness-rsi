@@ -4,4 +4,4 @@ llm:
   api_key: ""                        # 必填：deepseek API key（sk- 开头），自己填
   base_url: "https://api.deepseek.com"
   model: "deepseek-chat"             # 模型名：deepseek-chat / deepseek-reasoner 等，按需换
-  daily_call_limit: 100              # 每天最多调用次数（防失控）；缓存命中不消耗额度
+  daily_token_limit: 5000000         # 每日 token 上限（输入+输出合计）；缓存命中不消耗

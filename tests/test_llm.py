@@ -31,3 +31,18 @@ def test_analyze_packet_fenced_json_accepted(tmp_path):
     c = FakeClient("```json\n" + OK_JSON + "\n```")
     r = analyze_packet({"hash": "h3", "text": "x"}, c, AnalysisCache(tmp_path))
     assert r.get("acknowledged") is True
+
+
+def test_usage_tracker_counts_tokens(tmp_path):
+    from collector.llm import UsageTracker
+    t = UsageTracker(tmp_path)
+    assert t.tokens_today() == 0
+    t.record_tokens(1200)
+    t.record_tokens(300)
+    assert t.tokens_today() == 1500
+    assert UsageTracker(tmp_path).tokens_today() == 1500        # 落盘重载
+
+def test_extract_usage_reads_total_tokens():
+    from collector.llm import extract_usage
+    assert extract_usage({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 23, "total_tokens": 123}}) == 123
+    assert extract_usage({"choices": []}) == 0                   # 无 usage 字段按 0
