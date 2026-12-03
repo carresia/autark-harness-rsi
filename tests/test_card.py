@@ -17,7 +17,7 @@ def test_load_full_card(tmp_path):
 def test_defaults_on_minimal_card(tmp_path):
     card = load_card(write_card(tmp_path))
     assert card.workdirs is None and card.since is None
-    assert card.replay_runs == 3 and card.artifacts == ".pev" and card.problems == []
+    assert card.replay_runs == 3 and card.artifacts is None and card.problems == []
 
 
 @pytest.mark.parametrize("missing", ["skill", "install"])
@@ -60,3 +60,15 @@ def test_non_list_problems_raises(tmp_path):
 def test_non_numeric_replay_runs_raises(tmp_path):
     with pytest.raises(CardError, match="replay_runs"):
         load_card(_raw_card(tmp_path, "replay_runs: abc\n"))
+
+
+def test_empty_artifacts_raises(tmp_path):
+    # 空串会让快照目标变成整个工作目录（Path(wd) / "" == wd），必须拦下
+    with pytest.raises(CardError, match="artifacts"):
+        load_card(_raw_card(tmp_path, 'artifacts: ""\n'))
+
+
+def test_non_string_artifacts_raises(tmp_path):
+    # list/bool 会被 str() 强转成垃圾路径，静默误抄
+    with pytest.raises(CardError, match="artifacts"):
+        load_card(_raw_card(tmp_path, "artifacts: [a, b]\n"))

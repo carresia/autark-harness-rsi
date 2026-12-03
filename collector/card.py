@@ -20,7 +20,7 @@ class Card:
     since: Optional[str] = None
     problems: List[dict] = field(default_factory=list)
     replay_runs: int = 3
-    artifacts: str = ".pev"
+    artifacts: Optional[str] = None
 
 
 def _expand(item: str) -> Path:
@@ -57,6 +57,9 @@ def load_card(path: Path) -> Card:
         replay_runs = int(data.get("replay_runs", 3))
     except (TypeError, ValueError):
         raise CardError(f"replay_runs 必须是整数: {path}")
+    artifacts = data.get("artifacts")
+    if artifacts is not None and (not isinstance(artifacts, str) or not artifacts.strip()):
+        raise CardError(f"artifacts 必须是非空路径字符串: {path}")
 
     return Card(
         skill=str(data["skill"]),
@@ -65,5 +68,5 @@ def load_card(path: Path) -> Card:
         since=since,
         problems=problems or [],
         replay_runs=replay_runs,
-        artifacts=str(data.get("artifacts", ".pev")),
+        artifacts=artifacts,
     )
