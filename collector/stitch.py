@@ -11,6 +11,8 @@ from collector.scope import session_first_ts
 
 SID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PEV_PATH_RE = re.compile(r"\.pev/[^\s\"'<>）)，。；;,)！？?]+")
+# 真实键段：ASCII 路径字符（字母数字._-）。模板/通配/反引号/中文口语全是伪键
+SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def pev_key(path_text: str) -> Optional[str]:
@@ -18,8 +20,10 @@ def pev_key(path_text: str) -> Optional[str]:
     if not m:
         return None
     parts = m.group(0).split("/")
-    # parts[0]=".pev"；键取 轮次[/阶段] 两级：带扩展名的段是文件（state.json 等）不算阶段
     rest = parts[1:]
+    # 带扩展名的段是文件（state.json 等）不算阶段；段不像真路径（&lt/*//`/中文）整个键作废
+    if not rest or not all(SEG_RE.match(s) for s in rest):
+        return None
     if len(rest) >= 2 and "." not in rest[1]:
         return f".pev/{rest[0]}/{rest[1]}"
     return f".pev/{rest[0]}"

@@ -1,5 +1,4 @@
 """五件套案卷组装：proposal + 归档证据 → intent/behavior/discovery/verdict/scenario（FR-D5，CON-4）。"""
-import json
 from datetime import datetime
 from pathlib import Path
 from typing import List
@@ -16,21 +15,24 @@ def _parse_ts(ts):
         return None
 
 
-def _case_events(events: List[dict], cluster: dict) -> List[dict]:
-    sids = set(cluster.get("sessions", []))
-    return [e for e in events if e.get("session_id") in sids]
+def _seed_events(events: List[dict], seed: str) -> List[dict]:
+    """裁决/意图取种子（事发）会话的用户信号——纠偏与拍板发生在那里。"""
+    return [e for e in events if e.get("session_id") == seed]
 
 
-def _validated_quotes(proposal: dict, case_events: List[dict]) -> tuple:
-    """引文防幻觉：必须逐字出现在案内 user 信号原文中。返回 (保留, 丢弃数)。"""
+def _project_decisions(events: List[dict], project: str) -> List[dict]:
+    return [e for e in events if e["kind"] == "decision.recorded"
+            and e.get("session_id") == project]
+
+
+def _validated_quotes(proposal: dict, seed_events: List[dict]) -> tuple:
+    """引文防幻觉：必须逐字出现在种子会话 user 信号原文中。返回 (保留, 丢弃数)。"""
     corpus = []
-    for e in case_events:
+    for e in seed_events:
         if e["kind"] in ("user.typed", "user.correction", "user.acceptance"):
             corpus.append(e["payload"].get("text", ""))
         elif e["kind"] == "user.ask_answer":
-            p = e["payload"]
-            corpus.extend(p.get("answers", {}).values())
-            corpus.extend(json.dumps(p.get("answers", {}), ensure_ascii=False) for _ in (0,))
+            corpus.extend(str(v) for v in e["payload"].get("answers", {}).values())
     quotes = (proposal.get("response") or {}).get("verdict_quotes") or []
     kept = [q for q in quotes if any(q in c for c in corpus if c)]
     return kept, len(quotes) - len(kept)
@@ -41,14 +43,15 @@ def build_case(proposal: dict, case_id: str, project: str, events: List[dict],
                fingerprint: dict, out_root: Path) -> Path:
     case_dir = out_root / project / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
-    cev = _case_events(events, cluster)
     seed = proposal["session_id"]
-    quotes, dropped = _validated_quotes(proposal, cev)
+    sev = _seed_events(events, seed)
+    quotes, dropped = _validated_quotes(proposal, sev)
 
-    _write_intent(case_dir, cev, seed)
-    _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_project_root)
-    _write_discovery(case_dir, proposal, cev, cluster, graph, seed)
-    _write_verdict(case_dir, cev, quotes, dropped)
+    _write_intent(case_dir, sev, seed)
+    _write_behavior(case_dir, proposal, _project_decisions(events, project),
+                    quotes, fingerprint, artifacts_project_root)
+    _write_discovery(case_dir, proposal, sev, cluster, graph, seed)
+    _write_verdict(case_dir, sev, quotes, dropped)
     _write_scenario(case_dir, quotes)
     _maybe_notify_severe(proposal, case_id, out_root)
     return case_dir

@@ -46,3 +46,10 @@ def test_signal1_and_3_and_cluster(tmp_path):
 
 def test_cluster_unknown_seed_empty(tmp_path):
     assert cluster(["nope"], build_graph(tmp_path))["sessions"] == []
+
+def test_pev_key_rejects_template_junk():
+    assert pev_key("模板文本 .pev/&lt;轮次&gt;/x") is None      # HTML 转义模板
+    assert pev_key("通配 .pev/*/state.json") is None
+    assert pev_key("代码 .pev/`prd`/module") is None
+    assert pev_key("放 .pev/里 了") is None                    # 中文口语
+    assert pev_key("真实 .pev/prd-2026-11-28/module/x.md") == ".pev/prd-2026-11-28/module"
