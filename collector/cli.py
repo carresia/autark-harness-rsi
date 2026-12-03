@@ -174,7 +174,7 @@ def _distill(args) -> int:
         if out.exists():
             continue
         build_case(prop, case_id, proj, all_events, cl, graph,
-                   data_dir / "artifacts" / proj, fingerprint_cache[seed],
+                   data_dir / "artifacts", fingerprint_cache[seed],
                    data_dir / "cases")
         built += 1
         print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")

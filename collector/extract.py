@@ -63,7 +63,7 @@ def parse_session_file(path: Path) -> List[dict]:
     start_payload: dict = {}
     got_cli_version = got_model = False
     pending_asks: dict = {}          # tool_use_id -> questions
-    open_validates: dict = {}        # tool_use_id -> validate.run event dict（待配结果）
+    open_validates: dict = {}        # tool_use_id -> (ts, command)，配对完成才发事件（评审 I-4）
 
     def _blocks(content):
         if isinstance(content, list):
@@ -123,11 +123,7 @@ def parse_session_file(path: Path) -> List[dict]:
                             "dedupe_key": b.get("id"), "payload": payload,
                         })
                     elif name == "Bash" and "validate.py" in str(inp.get("command", "")):
-                        ev = {"kind": "validate.run", "session_id": session_id, "ts": ts,
-                              "dedupe_key": b.get("id"),
-                              "payload": {"command": inp.get("command"), "result_text": None}}
-                        events.append(ev)
-                        open_validates[b.get("id")] = ev
+                        open_validates[b.get("id")] = (ts, inp.get("command"))
                 continue
 
             if o.get("type") != "user":
@@ -145,7 +141,12 @@ def parse_session_file(path: Path) -> List[dict]:
                     raw = b.get("content", "")
                     if isinstance(raw, list):
                         raw = "\n".join(x.get("text", "") for x in raw if isinstance(x, dict))
-                    open_validates.pop(b.get("tool_use_id"))["payload"]["result_text"] = raw
+                    vts, vcmd = open_validates.pop(b.get("tool_use_id"))
+                    events.append({
+                        "kind": "validate.run", "session_id": session_id, "ts": vts,
+                        "dedupe_key": b.get("tool_use_id"),
+                        "payload": {"command": vcmd, "result_text": raw},
+                    })
                 if b.get("tool_use_id") in pending_asks:
                     qs = pending_asks.pop(b.get("tool_use_id"))
                     raw = b.get("content", "")

@@ -133,3 +133,13 @@ def test_validate_run_paired_result(tmp_path):
     runs = [e for e in parse_session_file(p) if e["kind"] == "validate.run"]
     assert len(runs) == 1
     assert runs[0]["payload"]["result_text"] == "依赖无环: true\nowner 唯一: true"
+
+def test_validate_run_unpaired_not_emitted_and_appended_complete(tmp_path):
+    # 评审 I-4：配对完成才发事件——tool_use 单独入库后再追加 result，载荷必须完整
+    p = make_session(tmp_path, WD, "sid00001")
+    add_assistant(p, [{"type": "tool_use", "id": "v-9", "name": "Bash",
+                       "input": {"command": "python3 validate.py"}}])
+    assert [e for e in parse_session_file(p) if e["kind"] == "validate.run"] == []
+    add_user_tool_result(p, "v-9", "依赖无环: true")
+    runs = [e for e in parse_session_file(p) if e["kind"] == "validate.run"]
+    assert len(runs) == 1 and runs[0]["payload"]["result_text"] == "依赖无环: true"

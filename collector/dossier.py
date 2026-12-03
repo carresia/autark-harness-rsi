@@ -1,7 +1,7 @@
 """五件套案卷组装：proposal + 归档证据 → intent/behavior/discovery/verdict/scenario（FR-D5，CON-4）。"""
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 _SEV_ORDER = {"severe": 0, "high": 1, "normal": 2}
 
@@ -67,12 +67,13 @@ def _sorted_sessions(cluster: dict, graph: dict):
 
 def _write_intent(case_dir, cev, seed) -> None:
     lines = ["# 意图（用户当时想干什么）", ""]
-    first = next((e for e in cev if e["kind"] == "user.typed" and e["session_id"] == seed
-                  and e.get("ts")), None)
+    typed = [e for e in cev if e["kind"] == "user.typed" and e["session_id"] == seed and e.get("ts")]
+    first = min(typed, key=lambda e: e["payload"].get("line_no", 0), default=None)  # 评审 I-3：按行号
     if first:
         lines += [f"种子会话首条指令（{first.get('ts')}，{first['payload'].get('line_no')} 行）：",
                   "", "> " + first["payload"]["text"].replace("\n", "\n> "), ""]
-    asks = [e for e in cev if e["kind"] == "user.ask_answer"]
+    asks = sorted((e for e in cev if e["kind"] == "user.ask_answer"),
+                  key=lambda e: e["payload"].get("line_no", 0))
     lines.append(f"## 选项问答（{len(asks)} 组）")
     for e in asks:
         p = e["payload"]
@@ -90,13 +91,33 @@ def _write_intent(case_dir, cev, seed) -> None:
     (case_dir / "intent.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _resolve_anchor(artifacts_root: Path, rel: str) -> Path:
-    """锚点文件解析：原样路径优先；LLM 常给不带 .pev 前缀的短路径 → 后缀匹配全快照。"""
-    f = artifacts_root / rel
-    if f.is_file():
-        return f
-    matches = sorted(artifacts_root.glob(f"**/{rel}"))
-    return matches[0] if matches else f
+def _resolve_anchor(artifacts_base: Path, rel: str) -> Optional[Path]:
+    """锚点解析三原则（评审 I-1/I-2/I-5）：只在快照内、跨档搜索、字面路径。
+
+    - 绝对路径：含 /.pev/ 的剥前缀落回快照；不含的一律判缺失，**绝不读快照外文件**
+    - 通配元字符（*?[]）：按字面处理，不做 glob 匹配（防 ValueError/误配）
+    - 解析顺序：各档原样相对路径 → 各档全库路径字面后缀匹配
+    """
+    if not rel:
+        return None
+    if rel.startswith("/") or "\\\\" in rel[:3]:
+        idx = rel.find("/.pev/")
+        if idx == -1:
+            return None
+        rel = ".pev/" + rel[idx + len("/.pev/"):]
+    rel = rel.lstrip("/")
+    projs = sorted(p for p in artifacts_base.iterdir() if p.is_dir()) \
+        if artifacts_base.is_dir() else []
+    for proj in projs:
+        cand = proj / rel
+        if cand.is_file():
+            return cand
+    needle = "/" + rel
+    for proj in projs:
+        for f in proj.rglob("*"):
+            if f.is_file() and str(f).endswith(needle):
+                return f
+    return None
 
 
 def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifacts_root) -> None:
@@ -106,9 +127,15 @@ def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifact
     lines.append(f"## 错误产出锚点（{len(anchors)} 个）")
     for a in anchors:
         rel, ln = a.get("file", ""), a.get("line", 0)
-        lines += ["", f"### {rel}:{ln} —— {a.get('note', '')}"]
         f = _resolve_anchor(artifacts_root, rel)
-        if not f.is_file():
+        shown = rel
+        if f is not None:                       # 解析成功 → 标题显示快照相对路径
+            try:
+                shown = str(f.relative_to(artifacts_root))
+            except ValueError:
+                shown = str(f)
+        lines += ["", f"### {shown}:{ln} —— {a.get('note', '')}"]
+        if f is None or not f.is_file():
             lines.append("> 文件缺失（快照中无此文件）")
             continue
         rows = f.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -156,7 +183,7 @@ def _write_discovery(case_dir, proposal, cev, cluster, graph, seed) -> None:
             if sid == seed:
                 continue
             ft = _parse_ts(graph["sessions"].get(sid, {}).get("first_ts"))
-            if ft:
+            if ft and ft > last_corr:            # 评审 M-2：早于纠偏的会话不输出谎报行
                 lines.append(f"- {sid[:8]} 首行时间晚于纠偏 {(ft - last_corr).days} 天")
     (case_dir / "discovery.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
