@@ -60,6 +60,11 @@ def load_card(path: Path) -> Card:
     artifacts = data.get("artifacts")
     if artifacts is not None and (not isinstance(artifacts, str) or not artifacts.strip()):
         raise CardError(f"artifacts 必须是非空路径字符串: {path}")
+    if artifacts is not None:
+        pa = Path(artifacts)
+        # "." 拼回工作目录本身、".." 越出一级、绝对路径整体替换（dest==src 会 rmtree 掉源），全拒
+        if pa.is_absolute() or ".." in pa.parts or str(pa) in (".", ".."):
+            raise CardError(f"artifacts 必须是工作目录内的相对子目录: {path}")
 
     return Card(
         skill=str(data["skill"]),

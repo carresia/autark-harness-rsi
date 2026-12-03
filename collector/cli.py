@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from collector.archive import ArchiveError, WorkdirStats, archive_workdir
-from collector.artifacts import snapshot_artifacts
+from collector.artifacts import SnapshotError, snapshot_artifacts
 from collector.card import CardError, load_card
 from collector.scope import discover_workdirs, since_cutoff, sessions_in_scope
 
@@ -74,6 +74,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         return _collect(args)
-    except (CardError, ArchiveError) as e:
+    except (CardError, ArchiveError, SnapshotError) as e:
         print(f"rsi: 错误: {e}", file=sys.stderr)
         return 1

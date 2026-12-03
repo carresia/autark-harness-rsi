@@ -72,3 +72,17 @@ def test_non_string_artifacts_raises(tmp_path):
     # list/bool 会被 str() 强转成垃圾路径，静默误抄
     with pytest.raises(CardError, match="artifacts"):
         load_card(_raw_card(tmp_path, "artifacts: [a, b]\n"))
+
+
+def test_dot_or_dotdot_artifacts_raises(tmp_path):
+    # "." 会让快照目标变成整个工作目录（Path(wd)/"." == wd），".." 越出一级——与空串同类灾难
+    with pytest.raises(CardError, match="artifacts"):
+        load_card(_raw_card(tmp_path, "artifacts: .\n"))
+    with pytest.raises(CardError, match="artifacts"):
+        load_card(_raw_card(tmp_path, "artifacts: ..\n"))
+
+
+def test_absolute_artifacts_raises(tmp_path):
+    # 绝对路径拼 Path 会整体替换：dest==src，rmtree 先删的就是源产物目录
+    with pytest.raises(CardError, match="artifacts"):
+        load_card(_raw_card(tmp_path, "artifacts: /abs/.pev\n"))
