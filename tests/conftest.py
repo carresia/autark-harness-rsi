@@ -44,3 +44,32 @@ def make_session(projects_root: Path, workdir: Path, sid: str, *,
     p = d / f"{sid}.jsonl"
     p.write_text("".join(json.dumps(l, ensure_ascii=False) + "\n" for l in lines))
     return p
+
+
+def _append(p, obj):
+    with p.open("a") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def add_user_typed(p, text, ts="2026-11-28T11:00:00.000Z", *, origin="human",
+                   is_meta=False, line_uuid=None, cwd="/Users/tester/project/proj-a"):
+    _append(p, {"type": "user", "timestamp": ts, "cwd": cwd, "uuid": line_uuid or f"u-{ts}",
+                "isMeta": is_meta or None, "origin": {"kind": origin} if origin else None,
+                "message": {"role": "user", "content": text}})
+
+
+def add_api_request(p, ts="2026-11-28T10:55:22.762Z", version="2.1.332"):
+    _append(p, {"type": "api-request", "sessionId": p.stem, "timestamp": ts, "version": version})
+
+
+def add_assistant(p, content_blocks, ts="2026-11-28T11:05:00.000Z", **top):
+    obj = {"type": "assistant", "timestamp": ts, "uuid": f"a-{ts}", "requestedModel": "claude-x",
+           "message": {"role": "assistant", "content": content_blocks}}
+    obj.update(top)
+    _append(p, obj)
+
+
+def add_user_tool_result(p, tool_use_id, content, ts="2026-11-28T11:06:00.000Z"):
+    _append(p, {"type": "user", "timestamp": ts, "uuid": f"r-{tool_use_id}",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}]}})
