@@ -90,3 +90,36 @@ def test_collect_packets_feeds_phase_outputs(tmp_path):
     fc = {x["path"]: x["content"] for x in pkts[0]["file_contents"]}
     assert ".pev/r1/module/output/M1/m.md" in fc
     assert "2|" in fc[".pev/r1/module/output/M1/m.md"]      # 带行号
+
+def test_phase_outputs_prefer_frequent_key(tmp_path):
+    # module 提 3 次、api 提 1 次；cap=1 时必须取 module 的文件（频次优先）
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
+    with p.open("a") as f:
+        for _ in range(3):
+            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "改 .pev/r1/module/output/M1/m.md"}]}},
+                               ensure_ascii=False) + "\n")
+        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "也看 .pev/r1/api/output/C1/c.md"}]}},
+                           ensure_ascii=False) + "\n")
+    art = tmp_path / "art" / "proj-a"
+    for rel in (".pev/r1/module/output/M1/m.md", ".pev/r1/api/output/C1/c.md"):
+        d = art / rel; d.parent.mkdir(parents=True); d.write_text("x\n", encoding="utf-8")
+    from collector.discover import _phase_outputs
+    got = _phase_outputs(p, tmp_path / "art", "proj-a", max_files=1)
+    assert [x["path"] for x in got] == [".pev/r1/module/output/M1/m.md"]
+
+def test_phase_outputs_fallback_across_projects(tmp_path):
+    # 本档（proj-b）无快照，回落到其他档找到同名阶段
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
+    with p.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "审 .pev/r1/module/output/M1/m.md"}]}},
+                           ensure_ascii=False) + "\n")
+    d = tmp_path / "art" / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    d.parent.mkdir(parents=True); d.write_text("第1行\n", encoding="utf-8")
+    from collector.discover import _phase_outputs
+    got = _phase_outputs(p, tmp_path / "art", "proj-b")          # proj-b 无快照
+    assert [x["path"] for x in got] == [".pev/r1/module/output/M1/m.md"]

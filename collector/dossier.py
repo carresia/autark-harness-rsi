@@ -90,7 +90,16 @@ def _write_intent(case_dir, cev, seed) -> None:
     (case_dir / "intent.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_root) -> None:
+def _resolve_anchor(artifacts_root: Path, rel: str) -> Path:
+    """锚点文件解析：原样路径优先；LLM 常给不带 .pev 前缀的短路径 → 后缀匹配全快照。"""
+    f = artifacts_root / rel
+    if f.is_file():
+        return f
+    matches = sorted(artifacts_root.glob(f"**/{rel}"))
+    return matches[0] if matches else f
+
+
+def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifacts_root) -> None:
     lines = ["# 行为（skill 交出了什么）", "",
              f"## 版本指纹", f"- tier {fingerprint['tier']}：`{fingerprint['value']}`（{fingerprint['note']}）", ""]
     anchors = (proposal.get("response") or {}).get("anchors") or []
@@ -98,7 +107,7 @@ def _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_root
     for a in anchors:
         rel, ln = a.get("file", ""), a.get("line", 0)
         lines += ["", f"### {rel}:{ln} —— {a.get('note', '')}"]
-        f = artifacts_root / rel
+        f = _resolve_anchor(artifacts_root, rel)
         if not f.is_file():
             lines.append("> 文件缺失（快照中无此文件）")
             continue
@@ -112,9 +121,7 @@ def _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_root
             lines.append(f"{mark}{i:>4}| {rows[i - 1]}")
     lines += ["", "## skill 落档的 decision（与裁决对照）"]
     matched = 0
-    for e in cev:
-        if e["kind"] != "decision.recorded":
-            continue
+    for e in decisions:
         p = e["payload"]
         if any(q in p.get("decision", "") or q in p.get("context", "") for q in quotes):
             matched += 1

@@ -83,28 +83,37 @@ def collect_packets(events: List[dict], session_path: Path,
 
 
 def _phase_outputs(session_path: Path, artifacts_root: Path, project: str, *,
-                   max_files: int = 8, max_lines: int = 200) -> List[dict]:
+                   max_files: int = 12, max_lines: int = 200) -> List[dict]:
     """种子会话触碰过的 .pev 阶段 → 快照里该阶段 output/ 的文档（带行号截选）。
 
-    错误产出常是脚本渲染出来的（会话从没 Read 过），只有把 output 文档内容给到，
-    LLM 才指得出真实行号。"""
+    - 阶段按**提及频次**排序（提得最多的阶段最相关，防字典序把名额让给无关阶段）
+    - 本档快照无该阶段 → 回落其他档（跨项目质询/审计会话引用客户产物是常态）
+    - 错误产出常是脚本渲染出来的（会话从没 Read 过），只有把 output 文档内容给到，
+      LLM 才指得出真实行号。
+    """
+    from collections import Counter
     from collector.stitch import pev_key
-    keys = set()
+    cnt = Counter()
     for line in session_path.open():
         k = pev_key(line)
         if k:
-            keys.add(k)
-    root = Path(artifacts_root) / project
-    if not root.is_dir():
+            cnt[k] += 1
+    if not cnt:
         return []
+    base = Path(artifacts_root)
+    roots = [base / project]
+    if base.is_dir():
+        roots += [d for d in sorted(base.iterdir()) if d.is_dir() and d.name != project]
     picked: List[Path] = []
-    for key in sorted(keys):
-        phase_dir = root / key
-        if not phase_dir.is_dir():
-            continue
-        for f in sorted(phase_dir.rglob("output/**/*.md")):
-            if f not in picked:
-                picked.append(f)
+    for key, _ in cnt.most_common():
+        for root in roots:
+            phase_dir = root / key
+            if not phase_dir.is_dir():
+                continue
+            for f in sorted(phase_dir.rglob("output/**/*.md")):
+                if f not in picked:
+                    picked.append(f)
+            break                                   # 本档命中该阶段即不回落他档
     out = []
     for f in picked[:max_files]:
         try:
@@ -112,8 +121,16 @@ def _phase_outputs(session_path: Path, artifacts_root: Path, project: str, *,
         except OSError:
             continue
         content = "\n".join(f"{i}|{row}" for i, row in enumerate(rows, 1))
-        out.append({"path": str(f.relative_to(root)), "content": content})
+        out.append({"path": _rel_from_artifacts(f, base), "content": content})
     return out
+
+
+def _rel_from_artifacts(f: Path, base: Path) -> str:
+    """文件相对其所属档位根的路径（含档位内结构，如 .pev/r1/module/output/M1/m.md）。"""
+    for parent in f.parents:
+        if parent.parent == base:
+            return str(f.relative_to(parent))
+    return f.name
 
 
 def _scan_window(session_path: Path, start_line: int, end_line) -> tuple:

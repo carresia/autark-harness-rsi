@@ -64,3 +64,12 @@ def test_severe_notice_written_under_data(tmp_path):
                _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"}, out_root)
     notice = tmp_path / "data" / "notices" / "severe.md"       # 必须落 .data/notices
     assert notice.is_file() and "case-sev" in notice.read_text(encoding="utf-8")
+
+def test_anchor_short_path_resolved(tmp_path):
+    # LLM 给短路径 M1/m.md（不带 .pev 前缀）→ 后缀匹配快照真文件
+    prop = _proposal(["不需要过度防御！！"])
+    prop["response"]["anchors"] = [{"file": "M1/m.md", "line": 3, "note": "禁令"}]
+    out = build_case(prop, "case-sp", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
+                     _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
+                     tmp_path / "cases")
+    assert "不实现保存、删除、防重放" in (out / "behavior.md").read_text(encoding="utf-8")
