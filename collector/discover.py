@@ -1,0 +1,113 @@
+"""自动发现：纠偏/愤怒捞取 → 上下文包 → LLM 判断（FR-D3/D5，拍板点 2 修订版）。"""
+import hashlib
+import json
+from pathlib import Path
+from typing import List
+
+from collector.extract import correction_tier  # noqa: F401  单一词表来源，re-export
+
+PROMPT_TEMPLATE = """你是"个人 skill 进化平台"的事故分析员。下面材料来自一次真实对话的归档：用户对 AI 助手（正在执行某个 skill）说了一句话（可能是纠偏/质疑/愤怒），随后助手做了回应。
+
+【判定规则】
+- acknowledged（bool）：助手回应中承认用户指出的错误，或按用户的要求改正了做法。只是敷衍道歉但没认错不算。
+- is_defect（bool）：问题源于 skill 的产出或行为（写错文档、过度扩写、放错位置、忽略要求等），而不是用户在提出一个全新需求。
+- severity："severe"（用户用了骂人/强烈不满词）或 "normal"。
+- summary（一句话，中文）：这是什么问题。
+- anchors：错误产出所在的文件与行号（从"涉事文件"和模型回应中推断；file 尽量给相对产物根的路径，推断不出就给空数组）。
+- verdict_quotes：用户原话中最能代表最终裁决的句子（1~3 条，必须逐字摘自用户原话，不许改写）。
+
+【材料】
+用户原话（愤怒级别：{severity}）：
+{text}
+
+模型回应（截选）：
+{replies}
+
+涉事文件（对话中被读取/搜索的路径）：
+{files}
+
+选项问答（如有）：
+{asks}
+
+【输出】只输出一个 JSON 对象，不要任何其他文字：
+{{"acknowledged": bool, "is_defect": bool, "severity": "normal"|"severe", "summary": "…", "anchors": [{{"file": "…", "line": 0, "note": "…"}}], "verdict_quotes": ["…"]}}"""
+
+
+def render_prompt(packet: dict) -> str:
+    replies = "\n---\n".join(packet.get("replies") or []) or "（无回应记录）"
+    files = "\n".join(packet.get("files") or []) or "（无）"
+    asks = "\n".join(
+        json.dumps(a.get("payload", {}), ensure_ascii=False) for a in packet.get("asks") or []
+    ) or "（无）"
+    return PROMPT_TEMPLATE.format(severity=packet.get("severity", "normal"),
+                                  text=packet.get("text", ""), replies=replies,
+                                  files=files, asks=asks)
+
+
+def collect_packets(events: List[dict], session_path: Path) -> List[dict]:
+    typed_lines = sorted(e["payload"].get("line_no", 0) for e in events
+                         if e["kind"] == "user.typed")
+    corrections = [e for e in events if e["kind"] == "user.correction"]
+    raw_windows = {}      # line_no -> (replies, files)
+    for corr in corrections:
+        ln = corr["payload"]["line_no"]
+        nxt = next((t for t in typed_lines if t > ln), None)
+        raw_windows[ln] = _scan_window(session_path, ln, nxt)
+
+    packets = []
+    for corr in corrections:
+        p = corr["payload"]
+        replies, files = raw_windows[p["line_no"]]
+        ln, nxt = p["line_no"], next((t for t in typed_lines if t > p["line_no"]), None)
+        asks = [e for e in events if e["kind"] == "user.ask_answer"
+                and ln < (e["payload"].get("line_no") or 0) and (nxt is None or e["payload"]["line_no"] < nxt)]
+        h = hashlib.md5(f"{corr['session_id']}\0{ln}\0{p['text']}".encode("utf-8")).hexdigest()
+        packets.append({"hash": h, "session_id": corr["session_id"], "line_no": ln,
+                        "ts": corr.get("ts"), "severity": p["severity"], "text": p["text"],
+                        "replies": replies, "files": files, "asks": asks})
+    return packets
+
+
+def _scan_window(session_path: Path, start_line: int, end_line) -> tuple:
+    replies, files = [], []
+    with session_path.open() as fh:
+        for line_no, line in enumerate(fh, 1):
+            if line_no <= start_line:
+                continue
+            if end_line is not None and line_no >= end_line:
+                break
+            try:
+                o = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(o, dict) or o.get("type") != "assistant":
+                continue
+            content = o.get("message", {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    if len(replies) < 3:
+                        replies.append(b["text"][:4000])
+                elif b.get("type") == "tool_use" and b.get("name") in ("Read", "Grep"):
+                    inp = b.get("input", {}) or {}
+                    target = inp.get("file_path") or inp.get("pattern")
+                    if target and target not in files:
+                        files.append(target)
+    return replies, files
+
+
+def judge_packets(packets: List[dict], client, cache) -> List[dict]:
+    from collector.llm import analyze_packet
+    proposals = []
+    for pkt in packets:
+        response = analyze_packet(pkt, client, cache)
+        established = (isinstance(response, dict)
+                       and response.get("acknowledged") is True
+                       and response.get("is_defect") is True)
+        proposals.append({"hash": pkt["hash"], "session_id": pkt["session_id"],
+                          "severity": pkt["severity"], "response": response,
+                          "established": established})
+    return proposals

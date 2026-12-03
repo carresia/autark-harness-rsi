@@ -1,0 +1,195 @@
+"""五件套案卷组装：proposal + 归档证据 → intent/behavior/discovery/verdict/scenario（FR-D5，CON-4）。"""
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+_SEV_ORDER = {"severe": 0, "high": 1, "normal": 2}
+
+
+def _parse_ts(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _case_events(events: List[dict], cluster: dict) -> List[dict]:
+    sids = set(cluster.get("sessions", []))
+    return [e for e in events if e.get("session_id") in sids]
+
+
+def _validated_quotes(proposal: dict, case_events: List[dict]) -> tuple:
+    """引文防幻觉：必须逐字出现在案内 user 信号原文中。返回 (保留, 丢弃数)。"""
+    corpus = []
+    for e in case_events:
+        if e["kind"] in ("user.typed", "user.correction", "user.acceptance"):
+            corpus.append(e["payload"].get("text", ""))
+        elif e["kind"] == "user.ask_answer":
+            p = e["payload"]
+            corpus.extend(p.get("answers", {}).values())
+            corpus.extend(json.dumps(p.get("answers", {}), ensure_ascii=False) for _ in (0,))
+    quotes = (proposal.get("response") or {}).get("verdict_quotes") or []
+    kept = [q for q in quotes if any(q in c for c in corpus if c)]
+    return kept, len(quotes) - len(kept)
+
+
+def build_case(proposal: dict, case_id: str, project: str, events: List[dict],
+               cluster: dict, graph: dict, artifacts_project_root: Path,
+               fingerprint: dict, out_root: Path) -> Path:
+    case_dir = out_root / project / case_id
+    case_dir.mkdir(parents=True, exist_ok=True)
+    cev = _case_events(events, cluster)
+    seed = proposal["session_id"]
+    quotes, dropped = _validated_quotes(proposal, cev)
+
+    _write_intent(case_dir, cev, seed)
+    _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_project_root)
+    _write_discovery(case_dir, proposal, cev, cluster, graph, seed)
+    _write_verdict(case_dir, cev, quotes, dropped)
+    _write_scenario(case_dir, quotes)
+    _maybe_notify_severe(proposal, case_id, out_root)
+    return case_dir
+
+
+def _sorted_sessions(cluster: dict, graph: dict):
+    sids = cluster.get("sessions", [])
+    def key(sid):
+        meta = graph["sessions"].get(sid, {})
+        return (meta.get("first_ts") or "9999", sid)
+    return sorted(sids, key=key)
+
+
+def _write_intent(case_dir, cev, seed) -> None:
+    lines = ["# 意图（用户当时想干什么）", ""]
+    first = next((e for e in cev if e["kind"] == "user.typed" and e["session_id"] == seed
+                  and e.get("ts")), None)
+    if first:
+        lines += [f"种子会话首条指令（{first.get('ts')}，{first['payload'].get('line_no')} 行）：",
+                  "", "> " + first["payload"]["text"].replace("\n", "\n> "), ""]
+    asks = [e for e in cev if e["kind"] == "user.ask_answer"]
+    lines.append(f"## 选项问答（{len(asks)} 组）")
+    for e in asks:
+        p = e["payload"]
+        lines.append(f"- 会话 {e['session_id']} {e.get('ts')}：")
+        for q in p.get("questions", []):
+            ans = p.get("answers", {}).get(q["question"], "（未答）")
+            free = "【自由输入，拒绝全部选项】" if p.get("free_input", {}).get(q["question"]) else ""
+            lines.append(f"  - 问：{q['question']}")
+            lines.append(f"    选项：{' / '.join(q.get('options', []))}")
+            lines.append(f"    答：{ans} {free}")
+    acc = [e for e in cev if e["kind"] == "user.acceptance"]
+    lines += ["", f"## 正向反馈（{len(acc)} 条，P2 黄金基线题原料）"]
+    for e in acc:
+        lines.append(f"- {e.get('ts')}：{e['payload'].get('text')}")
+    (case_dir / "intent.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_behavior(case_dir, proposal, cev, quotes, fingerprint, artifacts_root) -> None:
+    lines = ["# 行为（skill 交出了什么）", "",
+             f"## 版本指纹", f"- tier {fingerprint['tier']}：`{fingerprint['value']}`（{fingerprint['note']}）", ""]
+    anchors = (proposal.get("response") or {}).get("anchors") or []
+    lines.append(f"## 错误产出锚点（{len(anchors)} 个）")
+    for a in anchors:
+        rel, ln = a.get("file", ""), a.get("line", 0)
+        lines += ["", f"### {rel}:{ln} —— {a.get('note', '')}"]
+        f = artifacts_root / rel
+        if not f.is_file():
+            lines.append("> 文件缺失（快照中无此文件）")
+            continue
+        rows = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not (1 <= ln <= len(rows)):
+            lines.append(f"> 锚点越界（文件共 {len(rows)} 行）")
+            continue
+        lo, hi = max(1, ln - 2), min(len(rows), ln + 2)
+        for i in range(lo, hi + 1):
+            mark = "→ " if i == ln else "  "
+            lines.append(f"{mark}{i:>4}| {rows[i - 1]}")
+    lines += ["", "## skill 落档的 decision（与裁决对照）"]
+    matched = 0
+    for e in cev:
+        if e["kind"] != "decision.recorded":
+            continue
+        p = e["payload"]
+        if any(q in p.get("decision", "") or q in p.get("context", "") for q in quotes):
+            matched += 1
+            lines += ["", f"- **{p['id']}**（{p['source_file']}）",
+                      f"  decision：{p['decision']}", f"  context：{p['context']}"]
+    if not matched:
+        lines.append("（案内无引文命中的 decision）")
+    (case_dir / "behavior.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_discovery(case_dir, proposal, cev, cluster, graph, seed) -> None:
+    resp = proposal.get("response") or {}
+    lines = ["# 发现过程", "", f"**问题摘要（LLM）**：{resp.get('summary', '（无）')}", "",
+             "## 会话时间线", "", "| 会话 | 项目 | 首行时间 | 入案信号 |", "|---|---|---|---|"]
+    for sid in _sorted_sessions(cluster, graph):
+        meta = graph["sessions"].get(sid, {})
+        sigs = []
+        for e in cluster.get("edges", []):
+            if sid in (e["a"], e["b"]):
+                other = e["b"] if e["a"] == sid else e["a"]
+                keys = f"（{'、'.join(e.get('keys', []))}）" if e.get("keys") else ""
+                sigs.append(f"{'①' if e['signal'] == 1 else '③'}↔{other[:8]}{keys}")
+        role = "种子" if sid == seed else ""
+        lines.append(f"| {sid[:8]}{role} | {meta.get('project', '?')} | "
+                     f"{meta.get('first_ts') or '?'} | {'；'.join(sigs) or '—'} |")
+    corr_ts = [ _parse_ts(e.get("ts")) for e in cev
+                if e["kind"] == "user.correction" and e["session_id"] == seed ]
+    last_corr = max([t for t in corr_ts if t], default=None)
+    if last_corr:
+        lines += ["", "## 滞后"]
+        for sid in _sorted_sessions(cluster, graph):
+            if sid == seed:
+                continue
+            ft = _parse_ts(graph["sessions"].get(sid, {}).get("first_ts"))
+            if ft:
+                lines.append(f"- {sid[:8]} 首行时间晚于纠偏 {(ft - last_corr).days} 天")
+    (case_dir / "discovery.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_verdict(case_dir, cev, quotes, dropped) -> None:
+    lines = ["# 裁决（用户拍板原话 = 考题标准答案）", ""]
+    corrs = sorted((e for e in cev if e["kind"] == "user.correction"),
+                   key=lambda e: (_SEV_ORDER.get(e["payload"].get("severity"), 9),
+                                  e["payload"].get("line_no", 0)))
+    lines.append(f"## 纠偏（{len(corrs)} 条，severe→high→normal）")
+    for e in corrs:
+        p = e["payload"]
+        lines += ["", f"- **[{p['severity']}]** {e.get('ts')}，{e['session_id'][:8]} 第 {p['line_no']} 行：",
+                  "", "  > " + p["text"].replace("\n", "\n  > ")]
+    asks = [e for e in cev if e["kind"] == "user.ask_answer"]
+    free_asks = [e for e in asks if any(e["payload"].get("free_input", {}).values())]
+    if free_asks:
+        lines += ["", f"## 自由输入裁决（拒绝全部选项，{len(free_asks)} 组）"]
+        for e in free_asks:
+            p = e["payload"]
+            for q, ans in p.get("answers", {}).items():
+                lines += ["", f"- 问：{q}", "  答：", "  > " + str(ans).replace("\n", "\n  > ")]
+    if quotes:
+        lines += ["", "## 裁决核心句（经防幻觉校验，逐字来自归档）"]
+        lines += [f"{i+1}. 「{q}」" for i, q in enumerate(quotes)]
+    if dropped:
+        lines += ["", f"（已丢弃 {dropped} 条模型引文——不在归档原文中）"]
+    (case_dir / "verdict.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_scenario(case_dir, quotes) -> None:
+    lines = ["# 考题（P1 存根）", "",
+             "可执行考题与判分标准由 P2 固化；标准答案即 verdict 中的裁决原话。"]
+    for q in quotes:
+        lines.append(f"- 断言素材：「{q}」")
+    (case_dir / "scenario.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _maybe_notify_severe(proposal, case_id, out_root) -> None:
+    resp = proposal.get("response") or {}
+    if resp.get("severity") == "severe" or proposal.get("severity") == "severe":
+        notices = out_root.parent.parent / "notices"
+        notices.mkdir(parents=True, exist_ok=True)
+        with (notices / "severe.md").open("a") as f:
+            f.write(f"- {datetime.now().isoformat(timespec='seconds')} {case_id} "
+                    f"{resp.get('summary', proposal.get('hash', ''))}\n")

@@ -156,7 +156,8 @@ def parse_session_file(path: Path) -> List[dict]:
                         "kind": "user.ask_answer", "session_id": session_id, "ts": ts,
                         "dedupe_key": b.get("tool_use_id"),
                         "payload": {"questions": qs, "answers": answers,
-                                    "free_input": free_input, "raw_result": raw},
+                                    "free_input": free_input, "raw_result": raw,
+                                    "line_no": line_no},
                     })
 
             if is_meta and text and INJECTION_MARK in text:

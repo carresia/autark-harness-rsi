@@ -1,0 +1,53 @@
+import json
+from pathlib import Path
+from collector.discover import correction_tier, collect_packets, judge_packets
+from collector.extract import parse_session_file
+from collector.llm import AnalysisCache
+from conftest import make_session, add_user_typed, add_assistant
+
+WD = Path("/Users/tester/project/proj-a")
+
+from test_llm import OK_JSON
+
+def test_correction_tier_precedence():
+    assert correction_tier("你记录字节干啥？？愚蠢！！") == "severe"     # severe 压过 normal/！！
+    assert correction_tier("不需要过度防御！！") == "high"
+    assert correction_tier("什么叫复活？？") == "normal"
+    assert correction_tier("进行模块设计") is None
+
+def test_collect_packets_window(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
+    add_assistant(p, [{"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
+                       "input": {"questions": [{"question": "怎么改？", "header": "h",
+                                                "options": [{"label": "A"}, {"label": "B"}]}]}}])
+    from conftest import add_user_tool_result
+    add_user_tool_result(p, "q1", 'Your questions have been answered: "怎么改？"="A"')
+    add_assistant(p, [{"type": "text", "text": "你说得对，是我扩写过宽"}])
+    add_assistant(p, [{"type": "tool_use", "id": "rd1", "name": "Read",
+                       "input": {"file_path": "/w/.pev/r1/module/output/M1/m.md"}}])
+    add_user_typed(p, "继续", ts="2026-11-28T12:00:00.000Z", line_uuid="u2")   # 窗口右界
+    add_assistant(p, [{"type": "text", "text": "窗口外的回应"}])
+    pkts = collect_packets(parse_session_file(p), p)
+    assert len(pkts) == 1
+    assert pkts[0]["severity"] == "high"
+    assert "你说得对" in pkts[0]["replies"][0]
+    assert pkts[0]["files"] == ["/w/.pev/r1/module/output/M1/m.md"]
+    assert len(pkts[0]["asks"]) == 1 and pkts[0]["asks"][0]["payload"]["answers"]["怎么改？"] == "A"
+    assert all("窗口外" not in r for r in pkts[0]["replies"])
+
+def test_judge_established_filter(tmp_path):
+    packets = [{"hash": "a", "session_id": "s1", "severity": "high", "text": "x"},
+               {"hash": "b", "session_id": "s1", "severity": "normal", "text": "y"}]
+    answers = {"a": OK_JSON,
+               "b": json.dumps({"acknowledged": True, "is_defect": False}, ensure_ascii=False)}
+    class C:
+        def chat(self, m):
+            return answers["a" if "不需要" in str(m) or "x" in str(m) else "b"]
+    # 简化：按包文本路由
+    class Router:
+        def chat(self, m):
+            body = m[-1]["content"]
+            return answers["a"] if "x" in body else answers["b"]
+    props = judge_packets(packets, Router(), AnalysisCache(tmp_path))
+    assert [p["established"] for p in props] == [True, False]
