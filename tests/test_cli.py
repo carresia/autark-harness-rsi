@@ -23,8 +23,8 @@ def test_collect_then_rerun_all_skipped(tmp_path, capsys):
     rc, out, data = run_collect(tmp_path, capsys, "--workdir", str(WD_A), "--workdir", str(WD_B))
     assert rc == 0
     assert "新增 2 会话 / " in out and "、跳过 0" in out
-    assert (data / "artifacts" / "proj-a").exists() is False       # 无 .pev → 跳过且不建目录
-    assert "跳过: 不存在" in out
+    assert (data / "artifacts" / "proj-a").exists() is False       # 卡未声明 artifacts → 不做快照且不建目录
+    assert "卡未声明产物目录" in out
     rc2, out2, _ = run_collect(tmp_path, capsys, "--workdir", str(WD_A), "--workdir", str(WD_B))
     assert rc2 == 0 and "新增 0 会话 / 0 字节、跳过 2" in out2
 
@@ -67,6 +67,18 @@ def test_duplicate_basename_workdirs_error_before_any_archive(tmp_path, capsys):
     err = capsys.readouterr().err
     assert rc == 1 and "proj-a" in err
     assert not (data / "archive").exists()      # 拦截在任何归档之前
+
+
+def test_declared_artifacts_missing_dir_skips(tmp_path, capsys):
+    # 声明了 artifacts 但目录不存在：仍走 snapshot_artifacts 的"跳过: 不存在"
+    projects, targets, data = tmp_path / "p", tmp_path / "t", tmp_path / "d"
+    write_card(targets, artifacts=".pev")
+    make_session(projects, WD_A, "sid00001", invoke_skill="test-skill")
+    rc = main(["collect", "--skill", "test-skill", "--projects-root", str(projects),
+               "--targets-dir", str(targets), "--data-dir", str(data),
+               "--workdir", str(WD_A)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "跳过: 不存在" in out and ".pev" in out
 
 
 def test_rsi_script_help_smoke():

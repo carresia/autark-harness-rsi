@@ -56,8 +56,12 @@ def _collect(args) -> int:
         total.appended_sessions += stats.appended_sessions
         total.skipped_sessions += stats.skipped_sessions
         total.bytes_written += stats.bytes_written
-        status = snapshot_artifacts(workdir, card.artifacts, data_dir / "artifacts")
-        artifact_lines.append(f"产物快照 {workdir.name} ← {card.artifacts}: {status}")
+        if card.artifacts is None:
+            artifact_lines.append(
+                f"产物快照 {workdir.name}: 跳过: 卡未声明产物目录（对话型产出已由日志归档覆盖）")
+        else:
+            status = snapshot_artifacts(workdir, card.artifacts, data_dir / "artifacts")
+            artifact_lines.append(f"产物快照 {workdir.name} ← {card.artifacts}: {status}")
 
     changed = total.new_sessions + total.appended_sessions
     print(f"新增 {changed} 会话 / {total.bytes_written} 字节、跳过 {total.skipped_sessions}")
