@@ -33,3 +33,32 @@ def test_since_boundary_and_inclusion(tmp_path):
     got = {p.name for p in sessions_in_scope(tmp_path, WD, cutoff)}
     assert old.name not in got and {edge.name, new.name, no_ts.name} <= got
     assert len(sessions_in_scope(tmp_path, WD, None)) == 4
+
+
+from collector.scope import skill_names_in_session, skill_name_from_injection, \
+    read_session_cwd, discover_workdirs
+from conftest import DEFAULT_INVOKE
+
+
+def test_skill_name_three_sources():
+    old = DEFAULT_INVOKE.format(home="/Users/tester", skill="module-design", title="Module Design")
+    assert skill_name_from_injection(old) == "module-design"                # 老格式：路径 basename
+    assert skill_name_from_injection("---\nname: api-design\n---\nBase directory for this skill: /x/y\n") == "api-design"
+    assert skill_name_from_injection("<command-name>/superpowers:writing-plans</command-name>") == "writing-plans"
+
+
+def test_session_skill_names_and_cwd(tmp_path):
+    p = make_session(tmp_path, WD, "inv00001", invoke_skill="module-design")
+    assert skill_names_in_session(p) == {"module-design"}
+    assert read_session_cwd(p) == str(WD)
+
+
+def test_discovery_ignores_plain_mentions(tmp_path):
+    # 目录 A：真实注入（isMeta 行）→ 入选；目录 B：只在普通 user 正文里提及 → 不入选
+    make_session(tmp_path, WD, "aaa00001", invoke_skill="module-design")
+    wd_b = Path("/Users/tester/project/proj-b")
+    p = make_session(tmp_path, wd_b, "bbb00001", first_ts="2026-11-28T10:00:00.000Z")
+    with p.open("a") as f:
+        f.write('{"type": "user", "timestamp": "2026-11-28T11:00:00.000Z", "cwd": "%s", '
+                '"message": {"role": "user", "content": "我们去查 module-design 的日志吧"}}\n' % wd_b)
+    assert discover_workdirs(tmp_path, "module-design") == [WD]
