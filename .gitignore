@@ -6,3 +6,6 @@
 
 # SDD 工作区（技能脚本建，git 忽略）
 .superpowers/
+
+*/__pycache__/
+*.pyc
