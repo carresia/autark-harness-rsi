@@ -1,0 +1,7 @@
+# rsi 平台配置模板 —— 复制为同目录 config.yaml 并填写；config.yaml 已 gitignore，不会入库。
+# 环境变量 DEEPSEEK_API_KEY 优先生效（两者都设时 env 覆盖文件里的 key）。
+llm:
+  api_key: ""                        # 必填：deepseek API key（sk- 开头），自己填
+  base_url: "https://api.deepseek.com"
+  model: "deepseek-chat"             # 模型名：deepseek-chat / deepseek-reasoner 等，按需换
+  daily_call_limit: 100              # 每天最多调用次数（防失控）；缓存命中不消耗额度

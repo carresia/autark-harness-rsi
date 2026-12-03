@@ -27,6 +27,8 @@ def _build_parser() -> argparse.ArgumentParser:
     d.add_argument("--skill", required=True, help="对象卡名（targets/<skill>.yaml）")
     d.add_argument("--targets-dir", default=str(REPO_ROOT / "targets"))
     d.add_argument("--data-dir", default=str(REPO_ROOT / ".data"))
+    d.add_argument("--config", default=str(REPO_ROOT / "config.yaml"),
+                   help="平台配置（模板 config.example.yaml，key 自填）")
     d.add_argument("--reanalyze", action="store_true", help="忽略 LLM 分析缓存强制重析")
     return p
 
@@ -94,7 +96,7 @@ def _distill(args) -> int:
     from collector.extract import parse_session_file
     from collector.fingerprint import resolve_fingerprint
     from collector.llm import (AnalysisCache, DeepSeekClient, LLMError,
-                               load_llm_config)
+                               UsageTracker, load_llm_config)
     from collector.snapshots import iter_decisions
     from collector.stitch import build_graph, cluster
     from collector.store import init_db, insert_events, load_events
@@ -103,10 +105,10 @@ def _distill(args) -> int:
     data_dir = Path(args.data_dir)
     archive_root = data_dir / "archive"
 
-    config = load_llm_config(data_dir)
+    config = load_llm_config(Path(args.config))
     if config is None:
-        print("rsi: 错误: 未配置 LLM——设 DEEPSEEK_API_KEY 或写 <data_dir>/config.yaml "
-              "（llm:{api_key:…}），自动发现需要它", file=sys.stderr)
+        print("rsi: 错误: 未配置 LLM——填好 config.yaml（模板 config.example.yaml）"
+              "或设环境变量 DEEPSEEK_API_KEY；自动发现需要它", file=sys.stderr)
         return 1
     try:
         client = DeepSeekClient(config)
@@ -145,7 +147,9 @@ def _distill(args) -> int:
             cache_hits += 1
         else:
             llm_calls += 1
-    proposals = judge_packets(packets, client, cache)
+    usage = UsageTracker(data_dir)
+    proposals = judge_packets(packets, client, cache,
+                              usage=usage, limit=config.daily_call_limit)
 
     fingerprint_cache = {}
     established = [p for p in proposals if p["established"]]
@@ -173,7 +177,8 @@ def _distill(args) -> int:
         built += 1
         print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")
 
-    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次（缓存命中 {cache_hits}）")
+    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次（缓存命中 {cache_hits}；"
+          f"当日已用 {usage.calls_today()}/{config.daily_call_limit}）")
     print(f"立案 {len(established)}（新建 {built}）")
     notices = data_dir / "notices" / "severe.md"
     if notices.is_file():

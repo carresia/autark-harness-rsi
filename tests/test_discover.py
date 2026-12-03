@@ -51,3 +51,20 @@ def test_judge_established_filter(tmp_path):
             return answers["a"] if "x" in body else answers["b"]
     props = judge_packets(packets, Router(), AnalysisCache(tmp_path))
     assert [p["established"] for p in props] == [True, False]
+
+def test_judge_respects_daily_limit(tmp_path):
+    from collector.llm import UsageTracker
+    packets = [{"hash": "q1", "session_id": "s1", "severity": "high", "text": "a"},
+               {"hash": "q2", "session_id": "s1", "severity": "high", "text": "b"}]
+    class C:
+        def __init__(self): self.calls = 0
+        def chat(self, m):
+            self.calls += 1
+            return OK_JSON
+    c = C()
+    usage = UsageTracker(tmp_path)
+    props = judge_packets(packets, c, AnalysisCache(tmp_path), usage=usage, limit=1)
+    assert c.calls == 1                                          # 第二包不再调用
+    assert [p["established"] for p in props] == [True, False]
+    assert "限额" in str(props[1]["response"])
+    assert usage.calls_today() == 1

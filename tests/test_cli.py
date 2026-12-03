@@ -93,7 +93,7 @@ from collector.llm import DeepSeekClient
 OK_JSON = _json.dumps({"acknowledged": True, "is_defect": True, "severity": "high",
                        "summary": "s", "anchors": [], "verdict_quotes": []})
 
-def _seed(data_dir):
+def _seed(data_dir, cfg=True):
     arch = data_dir / "archive" / "proj-a"; arch.mkdir(parents=True)
     (arch / "s1.jsonl").write_text("".join(_json.dumps(l, ensure_ascii=False) + "\n" for l in [
         {"type": "meta", "mode": "primary", "sessionId": "s1"},
@@ -103,11 +103,12 @@ def _seed(data_dir):
     art = data_dir / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "iterations"
     art.mkdir(parents=True)
     (art / "01-artifact.json").write_text(_json.dumps({"decisions": []}))
-    (data_dir / "config.yaml").write_text(
-        "llm:\n  api_key: test-key\n  model: deepseek-chat\n")
+    if cfg:
+        (data_dir.parent / "config.yaml").write_text(
+            "llm:\n  api_key: test-key\n  model: deepseek-chat\n  daily_call_limit: 50\n")
 
 def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
-    targets, data = tmp_path / "t", tmp_path / "d"
+    targets, data, cfg_file = tmp_path / "t", tmp_path / "d", tmp_path / "config.yaml"
     write_card(targets, workdirs=["/Users/tester/project/proj-a"])
     _seed(data)
     calls = {"n": 0}
@@ -116,16 +117,17 @@ def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
         return OK_JSON
     monkeypatch.setattr(DeepSeekClient, "chat", fake_chat)
     rc = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
-               "--data-dir", str(data)])
+               "--data-dir", str(data), "--config", str(cfg_file)])
     out = capsys.readouterr().out
     assert rc == 0 and "立案 1" in out and "LLM 调用 1 次" in out
+    assert "当日已用 1/50" in out
     cases_dir = data / "cases" / "proj-a"
     (case_dir,) = list(cases_dir.iterdir())
     assert sorted(x.name for x in case_dir.iterdir()) == [
         "behavior.md", "discovery.md", "intent.md", "scenario.md", "verdict.md"]
     before = {p.name: p.read_bytes() for p in case_dir.iterdir()}
     rc2 = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
-                "--data-dir", str(data)])
+                "--data-dir", str(data), "--config", str(cfg_file)])
     out2 = capsys.readouterr().out
     assert rc2 == 0 and "LLM 调用 0 次" in out2 and "事件新增 0" in out2
     assert {p.name: p.read_bytes() for p in case_dir.iterdir()} == before
@@ -133,8 +135,7 @@ def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
 def test_distill_without_llm_config_fails(tmp_path, capsys):
     targets, data = tmp_path / "t", tmp_path / "d"
     write_card(targets, workdirs=["/Users/tester/project/proj-a"])
-    _seed(data)
-    (data / "config.yaml").unlink()
+    _seed(data, cfg=False)
     rc = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
-               "--data-dir", str(data)])
+               "--data-dir", str(data), "--config", str(tmp_path / "config.yaml")])
     assert rc == 1 and "DEEPSEEK_API_KEY" in capsys.readouterr().err

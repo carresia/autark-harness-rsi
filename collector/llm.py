@@ -1,9 +1,13 @@
-"""LLM 客户端与分析缓存（deepseek，OpenAI 兼容）——发现环节专用（拍板点 2 修订版）。"""
+"""LLM 客户端、配置与分析缓存（deepseek，OpenAI 兼容）——发现环节专用。
+
+配置文件是程序的一部分：仓库根 `config.yaml`（gitignore，key 由用户自填；模板见 config.example.yaml）。
+"""
 import json
 import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -19,24 +23,52 @@ class LLMConfig:
     api_key: str
     base_url: str = "https://api.deepseek.com"
     model: str = "deepseek-chat"
+    daily_call_limit: int = 100      # 每天最多调用次数；缓存命中不计入
 
 
-def load_llm_config(data_dir: Path) -> Optional[LLMConfig]:
-    env_key = os.environ.get("DEEPSEEK_API_KEY")
-    if env_key:
-        return LLMConfig(api_key=env_key)
-    cfg_file = data_dir / "config.yaml"
-    if cfg_file.is_file():
+def load_llm_config(config_path: Path) -> Optional[LLMConfig]:
+    """读 <repo>/config.yaml（模板 config.example.yaml）；env DEEPSEEK_API_KEY 优先覆盖 key。"""
+    raw = {}
+    if Path(config_path).is_file():
         try:
-            raw = yaml.safe_load(cfg_file.read_text()) or {}
+            raw = yaml.safe_load(Path(config_path).read_text()) or {}
         except yaml.YAMLError:
-            return None
-        llm = raw.get("llm") or {}
-        if isinstance(llm, dict) and llm.get("api_key"):
-            return LLMConfig(api_key=str(llm["api_key"]),
-                             base_url=str(llm.get("base_url", "https://api.deepseek.com")),
-                             model=str(llm.get("model", "deepseek-chat")))
-    return None
+            raw = {}
+    llm = raw.get("llm") or {}
+    if not isinstance(llm, dict):
+        llm = {}
+    env_key = os.environ.get("DEEPSEEK_API_KEY")
+    api_key = env_key or str(llm.get("api_key") or "")
+    if not api_key:
+        return None
+    return LLMConfig(api_key=api_key,
+                     base_url=str(llm.get("base_url", "https://api.deepseek.com")),
+                     model=str(llm.get("model", "deepseek-chat")),
+                     daily_call_limit=int(llm.get("daily_call_limit", 100)))
+
+
+class UsageTracker:
+    """当日调用计数，落 .data/llm-usage.json（运行数据归 .data/）。"""
+
+    def __init__(self, data_dir: Path):
+        self.path = Path(data_dir) / "llm-usage.json"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.today = datetime.now().strftime("%Y-%m-%d")
+        self._count = 0
+        if self.path.is_file():
+            try:
+                row = json.loads(self.path.read_text())
+                if row.get("date") == self.today:
+                    self._count = int(row.get("calls", 0))
+            except (json.JSONDecodeError, OSError, ValueError):
+                pass
+
+    def calls_today(self) -> int:
+        return self._count
+
+    def record_call(self) -> None:
+        self._count += 1
+        self.path.write_text(json.dumps({"date": self.today, "calls": self._count}))
 
 
 class DeepSeekClient:

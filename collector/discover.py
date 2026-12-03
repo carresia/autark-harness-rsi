@@ -99,11 +99,21 @@ def _scan_window(session_path: Path, start_line: int, end_line) -> tuple:
     return replies, files
 
 
-def judge_packets(packets: List[dict], client, cache) -> List[dict]:
+def judge_packets(packets: List[dict], client, cache, usage=None, limit: int = 100) -> List[dict]:
+    """逐包判断；usage 提供时遵守每日限额（缓存命中不消耗）。"""
     from collector.llm import analyze_packet
     proposals = []
     for pkt in packets:
+        cached = cache.get(pkt["hash"]) is not None
+        if not cached and usage is not None and usage.calls_today() >= limit:
+            proposals.append({"hash": pkt["hash"], "session_id": pkt["session_id"],
+                              "severity": pkt["severity"],
+                              "response": {"error": "超出当日调用限额，明日再析（或调大 config.yaml 的 daily_call_limit）"},
+                              "established": False})
+            continue
         response = analyze_packet(pkt, client, cache)
+        if not cached and usage is not None:
+            usage.record_call()
         established = (isinstance(response, dict)
                        and response.get("acknowledged") is True
                        and response.get("is_defect") is True)
