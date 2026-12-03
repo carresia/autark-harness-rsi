@@ -1,6 +1,7 @@
 """rsi collect 单命令串联：对象卡 → 范围 → 归档 → 产物快照 → 摘要 —— FR-C5，CON-8。"""
 import argparse
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional
 
@@ -34,6 +35,15 @@ def _collect(args) -> int:
 
     if not workdirs:
         workdirs = discover_workdirs(projects_root, card.skill)
+
+    # 档位按目录名分档（SPEC CON-1/FR-D5 的示例即 basename）；
+    # 同名不同路径会静默合并会话、产物快照互相覆盖毁证据，必须事前拦下
+    dups = [name for name, n in Counter(w.name for w in workdirs).items() if n > 1]
+    if dups:
+        print(f"rsi: 错误: 档位目录名冲突: {', '.join(sorted(dups))}"
+              f"——不同工作目录同名，归档/产物会互相覆盖，请检查 workdirs", file=sys.stderr)
+        return 1
+
     cutoff = since_cutoff(since) if since else None
 
     total = WorkdirStats()

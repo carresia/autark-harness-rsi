@@ -38,3 +38,25 @@ def test_bad_since_enum_raises(tmp_path):
 def test_missing_card_file_raises(tmp_path):
     with pytest.raises(CardError, match="no-such"):
         load_card(tmp_path / "no-such.yaml")
+
+
+def _raw_card(tmp_path, body: str) -> Path:
+    p = tmp_path / "test-skill.yaml"
+    p.write_text("skill: test-skill\ninstall: ~/.claude/skills/test-skill\n" + body)
+    return p
+
+
+def test_non_list_workdirs_raises(tmp_path):
+    # 手写卡漏了 "-"：字符串被逐字符迭代 → 15 个垃圾路径静默空转，必须拦下
+    with pytest.raises(CardError, match="workdirs"):
+        load_card(_raw_card(tmp_path, "workdirs: ~/project/a\n"))
+
+
+def test_non_list_problems_raises(tmp_path):
+    with pytest.raises(CardError, match="problems"):
+        load_card(_raw_card(tmp_path, "problems: oops\n"))
+
+
+def test_non_numeric_replay_runs_raises(tmp_path):
+    with pytest.raises(CardError, match="replay_runs"):
+        load_card(_raw_card(tmp_path, "replay_runs: abc\n"))

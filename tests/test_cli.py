@@ -53,6 +53,22 @@ def test_card_error_returns_1(tmp_path, capsys):
     assert rc == 1 and "install" in capsys.readouterr().err
 
 
+def test_duplicate_basename_workdirs_error_before_any_archive(tmp_path, capsys):
+    # 两个不同路径同 basename：档位按目录名分档会静默合并、产物快照互相覆盖，必须事前拦截
+    projects, targets, data = tmp_path / "p", tmp_path / "t", tmp_path / "d"
+    write_card(targets)
+    wd1 = Path("/Users/tester/project/x/proj-a")
+    wd2 = Path("/Users/tester/project/y/proj-a")
+    make_session(projects, wd1, "sid00001")
+    make_session(projects, wd2, "sid00002")
+    rc = main(["collect", "--skill", "test-skill", "--projects-root", str(projects),
+               "--targets-dir", str(targets), "--data-dir", str(data),
+               "--workdir", str(wd1), "--workdir", str(wd2)])
+    err = capsys.readouterr().err
+    assert rc == 1 and "proj-a" in err
+    assert not (data / "archive").exists()      # 拦截在任何归档之前
+
+
 def test_rsi_script_help_smoke():
     assert subprocess.run([str(REPO / "rsi"), "collect", "--help"],
                           capture_output=True).returncode == 0

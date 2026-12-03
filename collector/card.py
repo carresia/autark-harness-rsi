@@ -46,12 +46,24 @@ def load_card(path: Path) -> Card:
         raise CardError(f"since 只能取 {'/'.join(sorted(VALID_SINCE))}，收到: {since}")
 
     workdirs = data.get("workdirs")
+    if workdirs is not None and (
+            not isinstance(workdirs, list)
+            or not all(isinstance(w, str) for w in workdirs)):
+        raise CardError(f"workdirs 必须是路径列表（每项一个 '-'）: {path}")
+    problems = data.get("problems")
+    if problems is not None and not isinstance(problems, list):
+        raise CardError(f"problems 必须是列表: {path}")
+    try:
+        replay_runs = int(data.get("replay_runs", 3))
+    except (TypeError, ValueError):
+        raise CardError(f"replay_runs 必须是整数: {path}")
+
     return Card(
         skill=str(data["skill"]),
         install=_expand(str(data["install"])),
-        workdirs=[_expand(str(w)) for w in workdirs] if workdirs else None,
+        workdirs=[_expand(w) for w in workdirs] if workdirs else None,
         since=since,
-        problems=data.get("problems") or [],
-        replay_runs=int(data.get("replay_runs", 3)),
+        problems=problems or [],
+        replay_runs=replay_runs,
         artifacts=str(data.get("artifacts", ".pev")),
     )
