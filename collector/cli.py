@@ -1,4 +1,4 @@
-"""rsi collect 单命令串联：对象卡 → 范围 → 归档 → 产物快照 → 摘要 —— FR-C5，CON-8。"""
+"""rsi CLI：collect（P0 归档）+ distill（P1 发现组卷）。"""
 import argparse
 import sys
 from collections import Counter
@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rsi", description="个人 skill 进化平台（P0 收集器）")
+    p = argparse.ArgumentParser(prog="rsi", description="个人 skill 进化平台（P0 收集器 + P1 整理器）")
     sub = p.add_subparsers(dest="command", required=True)
     c = sub.add_parser("collect", help="按对象卡收集会话日志与产物目录")
     c.add_argument("--skill", required=True, help="对象卡名（targets/<skill>.yaml）")
@@ -23,6 +23,11 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--projects-root", default=str(Path.home() / ".claude" / "projects"))
     c.add_argument("--targets-dir", default=str(REPO_ROOT / "targets"))
     c.add_argument("--data-dir", default=str(REPO_ROOT / ".data"))
+    d = sub.add_parser("distill", help="归档 → 事件 → LLM 自动发现立案 → 五件套卷宗")
+    d.add_argument("--skill", required=True, help="对象卡名（targets/<skill>.yaml）")
+    d.add_argument("--targets-dir", default=str(REPO_ROOT / "targets"))
+    d.add_argument("--data-dir", default=str(REPO_ROOT / ".data"))
+    d.add_argument("--reanalyze", action="store_true", help="忽略 LLM 分析缓存强制重析")
     return p
 
 
@@ -73,7 +78,104 @@ def _collect(args) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        return _collect(args)
+        if args.command == "collect":
+            return _collect(args)
+        if args.command == "distill":
+            return _distill(args)
     except (CardError, ArchiveError, SnapshotError) as e:
         print(f"rsi: 错误: {e}", file=sys.stderr)
         return 1
+    return 2
+
+
+def _distill(args) -> int:
+    from collector.discover import collect_packets, judge_packets
+    from collector.dossier import build_case
+    from collector.extract import parse_session_file
+    from collector.fingerprint import resolve_fingerprint
+    from collector.llm import (AnalysisCache, DeepSeekClient, LLMError,
+                               load_llm_config)
+    from collector.snapshots import iter_decisions
+    from collector.stitch import build_graph, cluster
+    from collector.store import init_db, insert_events, load_events
+
+    card = load_card(Path(args.targets_dir) / f"{args.skill}.yaml")
+    data_dir = Path(args.data_dir)
+    archive_root = data_dir / "archive"
+
+    config = load_llm_config(data_dir)
+    if config is None:
+        print("rsi: 错误: 未配置 LLM——设 DEEPSEEK_API_KEY 或写 <data_dir>/config.yaml "
+              "（llm:{api_key:…}），自动发现需要它", file=sys.stderr)
+        return 1
+    try:
+        client = DeepSeekClient(config)
+    except LLMError as e:
+        print(f"rsi: 错误: {e}", file=sys.stderr)
+        return 1
+
+    # 档位：卡内 workdirs 的目录名；无 workdirs 用 archive 下全部目录
+    names = [w.name for w in card.workdirs] if card.workdirs else None
+    proj_dirs = sorted(p for p in archive_root.iterdir() if p.is_dir()
+                       and (names is None or p.name in names))
+
+    conn = init_db(data_dir / "events.db")
+    sessions_by_proj = {}
+    for proj_dir in proj_dirs:
+        files = sorted(proj_dir.glob("*.jsonl"))
+        added = 0
+        for f in files:
+            added += insert_events(conn, parse_session_file(f))
+        added += insert_events(conn, iter_decisions(data_dir / "artifacts" / proj_dir.name))
+        print(f"解析 {proj_dir.name}: {len(files)} 会话，事件新增 {added}")
+        sessions_by_proj[proj_dir.name] = [f.stem for f in files]
+    all_events = load_events(conn)
+
+    graph = build_graph(archive_root)
+    cache = AnalysisCache(data_dir)
+    if args.reanalyze:
+        cache._index.clear()
+
+    packets, llm_calls, cache_hits = [], 0, 0
+    for proj_dir in proj_dirs:
+        for f in sorted(proj_dir.glob("*.jsonl")):
+            packets.extend(collect_packets(load_events(conn, session_id=f.stem), f))
+    for pkt in packets:
+        if cache.get(pkt["hash"]) is not None:
+            cache_hits += 1
+        else:
+            llm_calls += 1
+    proposals = judge_packets(packets, client, cache)
+
+    fingerprint_cache = {}
+    established = [p for p in proposals if p["established"]]
+    built = 0
+    for prop in established:
+        seed = prop["session_id"]
+        proj = next((n for n, sids in sessions_by_proj.items() if seed in sids), None)
+        if proj is None:
+            continue
+        cl = cluster([seed], graph)
+        if seed not in fingerprint_cache:
+            invokes = [e["payload"]["text"] for e in all_events
+                       if e["kind"] == "skill.invoke" and e["session_id"] == seed]
+            start = next((e for e in all_events
+                          if e["kind"] == "session.start" and e["session_id"] == seed), None)
+            fingerprint_cache[seed] = resolve_fingerprint(
+                card.install, invokes, start["payload"].get("first_ts") if start else None)
+        case_id = f"{seed[:8]}-{prop['hash'][:6]}"
+        out = data_dir / "cases" / proj / case_id
+        if out.exists():
+            continue
+        build_case(prop, case_id, proj, all_events, cl, graph,
+                   data_dir / "artifacts" / proj, fingerprint_cache[seed],
+                   data_dir / "cases")
+        built += 1
+        print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")
+
+    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次（缓存命中 {cache_hits}）")
+    print(f"立案 {len(established)}（新建 {built}）")
+    notices = data_dir / "notices" / "severe.md"
+    if notices.is_file():
+        print(f"severe 通知 → {notices}")
+    return 0

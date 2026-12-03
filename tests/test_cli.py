@@ -84,3 +84,57 @@ def test_declared_artifacts_missing_dir_skips(tmp_path, capsys):
 def test_rsi_script_help_smoke():
     assert subprocess.run([str(REPO / "rsi"), "collect", "--help"],
                           capture_output=True).returncode == 0
+
+
+# ---- Task 9: distill ----
+import json as _json
+from collector.llm import DeepSeekClient
+
+OK_JSON = _json.dumps({"acknowledged": True, "is_defect": True, "severity": "high",
+                       "summary": "s", "anchors": [], "verdict_quotes": []})
+
+def _seed(data_dir):
+    arch = data_dir / "archive" / "proj-a"; arch.mkdir(parents=True)
+    (arch / "s1.jsonl").write_text("".join(_json.dumps(l, ensure_ascii=False) + "\n" for l in [
+        {"type": "meta", "mode": "primary", "sessionId": "s1"},
+        {"type": "user", "timestamp": "2026-11-28T10:00:00.000Z",
+         "cwd": "/Users/tester/project/proj-a", "uuid": "u1", "origin": {"kind": "human"},
+         "message": {"role": "user", "content": "不需要过度防御！！"}}]))
+    art = data_dir / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "iterations"
+    art.mkdir(parents=True)
+    (art / "01-artifact.json").write_text(_json.dumps({"decisions": []}))
+    (data_dir / "config.yaml").write_text(
+        "llm:\n  api_key: test-key\n  model: deepseek-chat\n")
+
+def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
+    targets, data = tmp_path / "t", tmp_path / "d"
+    write_card(targets, workdirs=["/Users/tester/project/proj-a"])
+    _seed(data)
+    calls = {"n": 0}
+    def fake_chat(self, msgs):
+        calls["n"] += 1
+        return OK_JSON
+    monkeypatch.setattr(DeepSeekClient, "chat", fake_chat)
+    rc = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
+               "--data-dir", str(data)])
+    out = capsys.readouterr().out
+    assert rc == 0 and "立案 1" in out and "LLM 调用 1 次" in out
+    cases_dir = data / "cases" / "proj-a"
+    (case_dir,) = list(cases_dir.iterdir())
+    assert sorted(x.name for x in case_dir.iterdir()) == [
+        "behavior.md", "discovery.md", "intent.md", "scenario.md", "verdict.md"]
+    before = {p.name: p.read_bytes() for p in case_dir.iterdir()}
+    rc2 = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
+                "--data-dir", str(data)])
+    out2 = capsys.readouterr().out
+    assert rc2 == 0 and "LLM 调用 0 次" in out2 and "事件新增 0" in out2
+    assert {p.name: p.read_bytes() for p in case_dir.iterdir()} == before
+
+def test_distill_without_llm_config_fails(tmp_path, capsys):
+    targets, data = tmp_path / "t", tmp_path / "d"
+    write_card(targets, workdirs=["/Users/tester/project/proj-a"])
+    _seed(data)
+    (data / "config.yaml").unlink()
+    rc = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
+               "--data-dir", str(data)])
+    assert rc == 1 and "DEEPSEEK_API_KEY" in capsys.readouterr().err
