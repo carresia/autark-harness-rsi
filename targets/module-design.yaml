@@ -5,8 +5,10 @@ install: ~/.claude/skills/module-design   # 安装地址（软链或实体目录
 workdirs:                # 只收集这些工作目录的日志；不填 = 全量：扫所有用过该 skill 的工作目录
   - ~/project/pre-mechunit/mechunit-memory
   - ~/project/pre-mechunit/pev-skills
-since: T-30              # 从哪天开始收集：T-1=从昨天起 / T-7=近一周 / T-30=近一月；不填 = 全部历史
+since: T-7              # 从哪天开始收集：T-1=从昨天起 / T-7=近一周 / T-30=近一月；不填 = 全部历史
                          # 注：d3/d4 种子会话是 2026-11-29~12-01 的，首次收集建议先手工补归档（见 PLAN.md 附录 A）
+
+artifacts: .pev           # 磁盘型产物根目录；不声明 = 不做目录快照（对话型 skill 不用填，产出已在日志归档里）
 
 problems:
   - kind: incident       # 具体事故：出过什么错
@@ -14,6 +16,6 @@ problems:
   - kind: incident
     desc: "MD5 缓存机制被硬塞给 M3 且无归属依据（d4）"
   - kind: quality        # 一般不满：慢、啰嗦、想精简
-    desc: "产出太长，希望精简"
+    desc: "skills写的太复杂，希望精简"
 
-replay_runs: 3           # 第 5 步沙箱里每版跑几遍（默认 3，可改）
+replay_runs: 1           # 第 5 步沙箱里每版跑几遍（默认 3，可改）
