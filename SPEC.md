@@ -77,10 +77,12 @@
 | FR-C6 | **产物目录快照**：对范围内每个工作目录，把对象卡 `artifacts:` 声明的产物根目录（缺省 `.pev`）整树复制到 `.data/artifacts/<workdir>/`，目录不存在则跳过（pev-skills 无 `.pev` 属正常）。不做日志-产物关联解析——那是 FR-D4 的活。快照是收集时刻状态而非事故时刻，不为恢复旧版预建机制 | §2-2、2026-12-03 拍板 |
 
 **P0 验收（= PLAN §4 DoD）**：
-- [ ] 三个种子会话 jsonl 均在 `.data/archive/<对应workdir>/`，与源逐字节一致（md5）
-- [ ] 范围正确：收进来的会话全部落在卡内 workdirs（或全量发现）且含该 skill 调用
-- [ ] 重复执行无副作用：再跑一遍，摘要显示全部跳过、归档无变化
-- [ ] 产物目录已快照：mechunit-memory 的 `.pev`（实测 1.8M）落在 `.data/artifacts/mechunit-memory/`；pev-skills 无 `.pev` 跳过不报错
+- [x] 三个种子会话 jsonl 均在 `.data/archive/<对应workdir>/`，与源逐字节一致（md5）
+- [x] 范围正确：收进来的会话全部落在卡内 workdirs（或全量发现）且含该 skill 调用
+- [x] 重复执行无副作用：再跑一遍，摘要显示全部跳过、归档无变化
+- [x] 产物目录已快照：mechunit-memory 的 `.pev`（实测 1.8M）落在 `.data/artifacts/mechunit-memory/`；pev-skills 无 `.pev` 跳过不报错
+
+> 范围口径（2026-12-03 拍板）：收集范围是**工作目录级**——卡内 workdirs（或全量发现命中）目录下的全部会话都归档；"含该 skill 调用"是目录入选条件（全量模式），不做逐会话过滤。依据：审计/质询两个种子会话无 skill 调用但验收要求入档。
 
 ### 3.2 P1 整理器（第 3 步）
 
