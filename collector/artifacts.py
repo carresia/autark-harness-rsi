@@ -7,7 +7,8 @@ def snapshot_artifacts(workdir: Path, artifacts_root: str, dest_root: Path) -> s
     src = Path(workdir) / artifacts_root
     if not src.is_dir():
         return "跳过: 不存在"
-    dest = Path(dest_root) / Path(workdir).name
+    # 保留 artifacts 根目录名（.pev），与客户仓内相对路径一致，P1 提取零换算
+    dest = Path(dest_root) / Path(workdir).name / artifacts_root
     if dest.exists():
         shutil.rmtree(dest)
     shutil.copytree(src, dest)
