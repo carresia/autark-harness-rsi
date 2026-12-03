@@ -108,3 +108,28 @@ def test_correction_severity_and_acceptance(tmp_path):
     assert corr == {"stupid-1": "severe", "d3-1": "high", "q-1": "normal"}
     acc = [e["dedupe_key"] for e in evs if e["kind"] == "user.acceptance"]
     assert acc == ["ok-1", "good-1"]
+
+
+# ---- Task 3: 工具事件 ----
+def test_patch_applied_write_edit(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    add_assistant(p, [{"type": "tool_use", "id": "w-1", "name": "Write",
+                       "input": {"file_path": "/x/state.json", "content": "{}"}}])
+    add_assistant(p, [{"type": "tool_use", "id": "e-1", "name": "Edit",
+                       "input": {"file_path": "/x/state.json", "old_string": "a", "new_string": "b"}}])
+    add_assistant(p, [{"type": "tool_use", "id": "r-1", "name": "Read",
+                       "input": {"file_path": "/x/state.json"}}])
+    patches = {e["payload"]["tool"]: e["payload"] for e in parse_session_file(p)
+               if e["kind"] == "patch.applied"}
+    assert set(patches) == {"Write", "Edit"}
+    assert patches["Write"]["content"] == "{}"
+    assert patches["Edit"]["old_string"] == "a" and patches["Edit"]["new_string"] == "b"
+
+def test_validate_run_paired_result(tmp_path):
+    p = make_session(tmp_path, WD, "sid00001")
+    add_assistant(p, [{"type": "tool_use", "id": "v-1", "name": "Bash",
+                       "input": {"command": "python3 .pev/validate.py --all"}}])
+    add_user_tool_result(p, "v-1", "依赖无环: true\nowner 唯一: true")
+    runs = [e for e in parse_session_file(p) if e["kind"] == "validate.run"]
+    assert len(runs) == 1
+    assert runs[0]["payload"]["result_text"] == "依赖无环: true\nowner 唯一: true"

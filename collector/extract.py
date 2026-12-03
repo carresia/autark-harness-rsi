@@ -63,6 +63,7 @@ def parse_session_file(path: Path) -> List[dict]:
     start_payload: dict = {}
     got_cli_version = got_model = False
     pending_asks: dict = {}          # tool_use_id -> questions
+    open_validates: dict = {}        # tool_use_id -> validate.run event dict（待配结果）
 
     def _blocks(content):
         if isinstance(content, list):
@@ -97,7 +98,10 @@ def parse_session_file(path: Path) -> List[dict]:
 
             if o.get("type") == "assistant":
                 for b in _blocks(o.get("message", {}).get("content")):
-                    if b.get("type") == "tool_use" and b.get("name") == "AskUserQuestion":
+                    if b.get("type") != "tool_use":
+                        continue
+                    name, inp = b.get("name"), b.get("input", {}) or {}
+                    if name == "AskUserQuestion":
                         qs = []
                         for q in b.get("input", {}).get("questions", []):
                             qs.append({
@@ -106,6 +110,24 @@ def parse_session_file(path: Path) -> List[dict]:
                                 "options": [opt.get("label", "") for opt in q.get("options", [])],
                             })
                         pending_asks[b.get("id")] = qs
+                    elif name in ("Write", "Edit"):
+                        payload = {"tool": name, "file_path": inp.get("file_path"),
+                                   "input": inp}
+                        if name == "Write":
+                            payload["content"] = inp.get("content")
+                        else:
+                            payload["old_string"] = inp.get("old_string")
+                            payload["new_string"] = inp.get("new_string")
+                        events.append({
+                            "kind": "patch.applied", "session_id": session_id, "ts": ts,
+                            "dedupe_key": b.get("id"), "payload": payload,
+                        })
+                    elif name == "Bash" and "validate.py" in str(inp.get("command", "")):
+                        ev = {"kind": "validate.run", "session_id": session_id, "ts": ts,
+                              "dedupe_key": b.get("id"),
+                              "payload": {"command": inp.get("command"), "result_text": None}}
+                        events.append(ev)
+                        open_validates[b.get("id")] = ev
                 continue
 
             if o.get("type") != "user":
@@ -117,7 +139,14 @@ def parse_session_file(path: Path) -> List[dict]:
             origin_kind = (o.get("origin") or {}).get("kind")
 
             for b in _blocks(content):
-                if b.get("type") == "tool_result" and b.get("tool_use_id") in pending_asks:
+                if b.get("type") != "tool_result":
+                    continue
+                if b.get("tool_use_id") in open_validates:
+                    raw = b.get("content", "")
+                    if isinstance(raw, list):
+                        raw = "\n".join(x.get("text", "") for x in raw if isinstance(x, dict))
+                    open_validates.pop(b.get("tool_use_id"))["payload"]["result_text"] = raw
+                if b.get("tool_use_id") in pending_asks:
                     qs = pending_asks.pop(b.get("tool_use_id"))
                     raw = b.get("content", "")
                     if isinstance(raw, list):
