@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from collector.evidence import collect_behavior_events
 from collector.extract import correction_tier  # noqa: F401  单一词表来源，re-export
 from collector.stitch import pev_key
 
@@ -107,24 +108,6 @@ def render_select_prompt(text: str, behavior_text: str, index_text: str, budget:
 # 1. 质疑之前的行为还原
 # ---------------------------------------------------------------------------
 
-def _blocks(content):
-    if isinstance(content, list):
-        for b in content:
-            if isinstance(b, dict):
-                yield b
-
-
-def _round_has_tool_use(lines_by_no: Dict[int, dict], lo: int, hi: int) -> bool:
-    for ln in range(lo, hi):
-        o = lines_by_no.get(ln)
-        if not (isinstance(o, dict) and o.get("type") == "assistant"):
-            continue
-        for b in _blocks(o.get("message", {}).get("content")):
-            if b.get("type") == "tool_use":
-                return True
-    return False
-
-
 def _tool_use_label(b: dict) -> str:
     name, inp = b.get("name"), (b.get("input") or {})
     if name in ("Write", "Edit", "MultiEdit"):
@@ -138,38 +121,6 @@ def _tool_use_label(b: dict) -> str:
     return f"{name} {json.dumps(inp, ensure_ascii=False)[:80]}"
 
 
-def _render_round(lines_by_no: Dict[int, dict], lo: int, hi: int) -> List[str]:
-    """把 [lo, hi) 行范围内的一个回合渲染成紧凑文本行，同类同目标调用合并。"""
-    out: List[str] = []
-    seen_tool_labels: Dict[str, int] = {}
-    for ln in range(lo, hi):
-        o = lines_by_no.get(ln)
-        if not (isinstance(o, dict) and o.get("type") == "assistant"):
-            continue
-        for b in _blocks(o.get("message", {}).get("content")):
-            if b.get("type") == "text" and b.get("text", "").strip():
-                out.append(f"[文本] {b['text'][:MAX_TEXT_BLOCK]}")
-            elif b.get("type") == "tool_use":
-                label = _tool_use_label(b)
-                seen_tool_labels[label] = seen_tool_labels.get(label, 0) + 1
-    for ln in range(lo, hi):
-        o = lines_by_no.get(ln)
-        if not (isinstance(o, dict) and o.get("type") == "user"):
-            continue
-        for b in _blocks(o.get("message", {}).get("content")):
-            if b.get("type") != "tool_result":
-                continue
-            raw = b.get("content", "")
-            if isinstance(raw, list):
-                raw = "\n".join(x.get("text", "") for x in raw if isinstance(x, dict))
-            raw = str(raw)[:MAX_TOOL_RESULT]
-            out.append(f"[工具结果] {raw}")
-    for label, n in seen_tool_labels.items():
-        suffix = f"（×{n}）" if n > 1 else ""
-        out.insert(0, f"[工具调用] {label}{suffix}")
-    return out
-
-
 def _prior_behavior(session_path: Path, typed_lines: List[int], corr_line: int) -> Tuple[str, str]:
     """往前回看回合，直到看到有工具调用的回合为止；返回 (行为文本, 说明)。
 
@@ -179,43 +130,55 @@ def _prior_behavior(session_path: Path, typed_lines: List[int], corr_line: int) 
       回合或者到达会话开头。
     - 超过 MAX_BEHAVIOR_CHARS 时保留末尾（离用户发言更近的部分），并记录省略字数。
     """
-    earlier = sorted(t for t in typed_lines if t < corr_line)
-    if not earlier:
+    if not any(t < corr_line for t in typed_lines):
         return "", "会话首条发言，之前无行为"
+    return _behavior_prompt(collect_behavior_events(session_path, typed_lines, corr_line),
+                            typed_lines, corr_line)
 
-    lines_by_no: Dict[int, dict] = {}
-    with session_path.open() as fh:
-        for i, raw in enumerate(fh, 1):
-            if i > corr_line:
-                break
-            try:
-                lines_by_no[i] = json.loads(raw)
-            except (json.JSONDecodeError, ValueError):
-                lines_by_no[i] = None
 
-    # 候选回合边界：每个 earlier 项是"上一条用户发言行号"；回合 = (该行号, 下一条用户发言或 corr_line]
-    bounds = earlier + [corr_line]
-    start_idx = len(bounds) - 2   # 紧邻的上一回合
-    chosen_lo = None
-    while start_idx >= 0:
-        lo, hi = bounds[start_idx], bounds[start_idx + 1]
-        if _round_has_tool_use(lines_by_no, lo, hi) or start_idx == 0:
-            chosen_lo = lo
-            break
-        start_idx -= 1
-    if chosen_lo is None:
-        chosen_lo = bounds[-2]
-
-    rendered: List[str] = []
-    for i in range(start_idx, len(bounds) - 1):
-        rendered += _render_round(lines_by_no, bounds[i], bounds[i + 1])
-    text = "\n".join(rendered)
-    note = f"第 {chosen_lo} 行起的 {len(bounds) - 1 - start_idx} 个回合"
+def _behavior_prompt(events: List[dict], typed_lines: List[int], corr_line: int) -> Tuple[str, str]:
+    """结构化行为事件 → (提示词文本, 说明)。回看范围由 collect_behavior_events 决定，与证据目录同源。"""
+    text = "\n".join(_render_behavior(events))
+    first = min((e["round"] for e in events), default=None)
+    if first is None:
+        note = "之前的行为里没有助手输出"
+    else:   # 回合数按用户发言行号数，助手没有任何输出的回合也算在内
+        note = f"第 {first} 行起的 {sum(1 for t in typed_lines if first <= t < corr_line)} 个回合"
     if len(text) > MAX_BEHAVIOR_CHARS:
         omitted = len(text) - MAX_BEHAVIOR_CHARS
         text = text[-MAX_BEHAVIOR_CHARS:]
         note += f"（超长，省略前 {omitted} 字符，保留末尾）"
     return text, note
+
+
+def _render_behavior(events: List[dict]) -> List[str]:
+    """按回合分块渲染成紧凑文本行。"""
+    rounds: Dict[int, List[dict]] = {}
+    for ev in events:
+        rounds.setdefault(ev["round"], []).append(ev)
+    out: List[str] = []
+    for lo in sorted(rounds):
+        out += _render_round_events(rounds[lo])
+    return out
+
+
+def _render_round_events(evs: List[dict]) -> List[str]:
+    """一个回合：文本块、工具结果截短，同类同目标调用合并成一行。"""
+    out: List[str] = []
+    seen_tool_labels: Dict[str, int] = {}
+    for ev in evs:
+        if ev["kind"] == "text":
+            out.append(f"[文本] {ev['text'][:MAX_TEXT_BLOCK]}")
+        elif ev["kind"] == "tool_use":
+            label = _tool_use_label({"name": ev["tool"], "input": ev["input"]})
+            seen_tool_labels[label] = seen_tool_labels.get(label, 0) + 1
+    for ev in evs:
+        if ev["kind"] == "tool_result":
+            out.append(f"[工具结果] {str(ev['text'])[:MAX_TOOL_RESULT]}")
+    for label, n in seen_tool_labels.items():
+        suffix = f"（×{n}）" if n > 1 else ""
+        out.insert(0, f"[工具调用] {label}{suffix}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -299,17 +262,27 @@ def _quote_origin_in_behavior(quotes: List[str], behavior_text: str) -> Optional
 # 3. 候选文档清单 + 文档选取
 # ---------------------------------------------------------------------------
 
-def _list_snapshot_docs(artifacts_root: Path, project: str) -> List[Path]:
-    """快照里全部 output/**/*.md，本档优先，其余档跟在后面（供跨档候选）。"""
+def _normalize_root(artifact_root: Optional[str]) -> Optional[str]:
+    """产物根目录声明 → 规范相对路径；没有声明返回 None。"""
+    root = (artifact_root or "").strip()
+    if root.startswith("./"):
+        root = root[2:]
+    return root.rstrip("/") or None
+
+
+def _list_snapshot_docs(artifacts_root: Path, project: str,
+                        artifact_root: str = ".pev") -> List[Path]:
+    """快照里声明的产物根目录下全部 *.md，本档优先，其余档跟在后面（供跨档候选）。"""
     base = Path(artifacts_root)
-    if not base.is_dir():
+    if not base.is_dir() or not artifact_root:
         return []
     roots = [base / project] + [d for d in sorted(base.iterdir())
                                 if d.is_dir() and d.name != project]
     out: List[Path] = []
     for root in roots:
-        if root.is_dir():
-            out += sorted(root.rglob("output/**/*.md"))
+        sub = root / artifact_root
+        if sub.is_dir():
+            out += sorted(sub.rglob("*.md"))
     return out
 
 
@@ -322,12 +295,17 @@ def _rel_from_artifacts(f: Path, base: Path, project: str) -> str:
         return str(rel)
 
 
-def _session_phase_docs(session_path: Path, artifacts_root: Path, project: str) -> List[Path]:
-    """本会话提到过的 .pev 阶段 → 快照里该阶段全部 output 文档（跨档回落），用作选材候选池。"""
+def _session_phase_docs(session_path: Path, artifacts_root: Path, project: str,
+                        artifact_root: str = ".pev") -> List[Path]:
+    """本会话提到过的产物阶段目录 → 快照里该阶段全部文档（跨档回落），用作选材候选池。
+
+    阶段键只认 pev 家族的 `<根目录>/<轮次>/<阶段>` 写法，且必须落在声明的产物根目录之下。
+    """
+    prefix = f"{_normalize_root(artifact_root)}/" if artifact_root else None
     keys = set()
-    for line in session_path.open():
+    for line in session_path.open(encoding="utf-8", errors="replace"):
         k = pev_key(line)
-        if k:
+        if k and prefix and k.startswith(prefix):
             keys.add(k)
     if not keys:
         return []
@@ -339,7 +317,7 @@ def _session_phase_docs(session_path: Path, artifacts_root: Path, project: str) 
         for root in roots:
             phase_dir = root / key
             if phase_dir.is_dir():
-                for f in sorted(phase_dir.rglob("output/**/*.md")):
+                for f in sorted(phase_dir.rglob("*.md")):
                     if f not in picked:
                         picked.append(f)
                 break
@@ -589,19 +567,33 @@ def _scan_window(session_path: Path, start_line: int, end_line) -> tuple:
 # 主入口
 # ---------------------------------------------------------------------------
 
+_EMPTY_EVIDENCE = {"quote_hits": [], "read_failed": [], "direct_reason": {}, "select_reason": None,
+                   "select_rejected": [], "status": None, "candidates": [], "selected": [],
+                   "unselected": []}
+_UNDECLARED_ROOT = ("产物根目录未声明：对象卡没有填 artifacts，skill 说明书也没有写出"
+                    "“`X/` 是…根目录”；只用了会话日志里的行为证据")
+
 def collect_packets(events: List[dict], session_path: Path,
                     artifacts_root: Path = None, project: str = None,
                     doc_budget: int = DEFAULT_DOC_BUDGET,
                     select_client=None, select_cache=None,
-                    usage=None, token_limit: int = 5_000_000, stats=None) -> List[dict]:
+                    usage=None, token_limit: int = 5_000_000, stats=None,
+                    artifact_root: str = ".pev") -> List[dict]:
     """usage/token_limit 给出时，选材调用遵守与分析调用相同的当日限额——超限直接
-    标"关联不确定"不发请求；不给出时（如测试）不设限。stats 给出时累计实际调用与缓存命中。"""
+    标"关联不确定"不发请求；不给出时（如测试）不设限。stats 给出时累计实际调用与缓存命中。
+
+    artifact_root 是产物根目录声明（对象卡 artifacts 优先，其次 skill 说明书）。传 None 表示
+    两处都没有声明：不去猜产物位置，只用会话日志里的行为证据，并在选材记录里写明缺失。
+    每个包带 behavior_events（质疑之前行为的结构化事件），证据目录与提示词文本同源。
+    """
     typed_lines = sorted(e["payload"].get("line_no", 0) for e in events
                          if e["kind"] == "user.typed")
     corrections = [e for e in events if e["kind"] == "user.correction"]
     proj = project or session_path.parent.name
-    snapshot_docs = _list_snapshot_docs(artifacts_root, proj) if artifacts_root else []
-    phase_docs = _session_phase_docs(session_path, artifacts_root, proj) if artifacts_root else []
+    root = _normalize_root(artifact_root)
+    scan = artifacts_root is not None and root is not None
+    snapshot_docs = _list_snapshot_docs(artifacts_root, proj, root) if scan else []
+    phase_docs = _session_phase_docs(session_path, artifacts_root, proj, root) if scan else []
 
     packets = []
     for corr in corrections:
@@ -612,7 +604,10 @@ def collect_packets(events: List[dict], session_path: Path,
         asks = [e for e in events if e["kind"] == "user.ask_answer"
                 and ln < (e["payload"].get("line_no") or 0) and (nxt is None or e["payload"]["line_no"] < nxt)]
 
-        behavior_text, behavior_note = _prior_behavior(session_path, typed_lines, ln)
+        behavior_events = collect_behavior_events(session_path, typed_lines, ln)
+        behavior_text, behavior_note = (
+            "", "会话首条发言，之前无行为") if not any(t < ln for t in typed_lines) \
+            else _behavior_prompt(behavior_events, typed_lines, ln)
         ref_sids = SID_RE.findall(p["text"])
         quotes = _extract_quotes(p["text"])
         literal_paths = _extract_literal_paths(p["text"])
@@ -620,7 +615,9 @@ def collect_packets(events: List[dict], session_path: Path,
         quote_origin = _quote_origin_in_behavior(quotes, behavior_text)
 
         file_contents, evidence = [], {"status": "关联不确定"}
-        if artifacts_root is not None:
+        if artifacts_root is not None and not scan:
+            evidence = {**_EMPTY_EVIDENCE, "status": "关联不确定", "select_reason": _UNDECLARED_ROOT}
+        elif artifacts_root is not None:
             sel = _select_documents(
                 p["text"], behavior_text, quotes, literal_paths, product_ids,
                 snapshot_docs, phase_docs, artifacts_root, proj, doc_budget,
@@ -638,6 +635,7 @@ def collect_packets(events: List[dict], session_path: Path,
             "quote_origin": (f"质疑之前的行为记录（{quote_origin[:60]}…）" if quote_origin else None),
             "ref_session_ids": ref_sids,
             "evidence": evidence,
+            "project": proj, "artifact_root": root, "behavior_events": behavior_events,
         })
     return packets
 

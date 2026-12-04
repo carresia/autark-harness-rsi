@@ -47,14 +47,6 @@ def test_fabricated_quote_dropped(tmp_path):
     v = (out / "verdict.md").read_text(encoding="utf-8")
     assert "模型编造的引文" not in v and "已丢弃 1 条模型引文" in v
 
-def test_anchor_out_of_range_noted(tmp_path):
-    prop = _proposal(["不需要过度防御！！"])
-    prop["response"]["anchors"] = [{"file": ".pev/r1/module/output/M1/m.md", "line": 99, "note": "x"}]
-    out = build_case(prop, "case-003", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
-                     _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    assert "锚点越界" in (out / "behavior.md").read_text(encoding="utf-8")
-
 def test_severe_notice_written_under_data(tmp_path):
     prop = _proposal(["不需要过度防御！！"])
     prop["severity"] = "severe"
@@ -64,55 +56,6 @@ def test_severe_notice_written_under_data(tmp_path):
                _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"}, out_root)
     notice = tmp_path / "data" / "notices" / "severe.md"       # 必须落 .data/notices
     assert notice.is_file() and "case-sev" in notice.read_text(encoding="utf-8")
-
-def test_anchor_short_path_resolved(tmp_path):
-    # LLM 给短路径 M1/m.md（不带 .pev 前缀）→ 后缀匹配快照真文件
-    prop = _proposal(["不需要过度防御！！"])
-    prop["response"]["anchors"] = [{"file": "M1/m.md", "line": 3, "note": "禁令"}]
-    out = build_case(prop, "case-sp", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
-                     _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    assert "不实现保存、删除、防重放" in (out / "behavior.md").read_text(encoding="utf-8")
-
-
-def test_anchor_absolute_path_never_escapes_snapshot(tmp_path):
-    # LLM 照抄会话里的绝对路径：含 /.pev/ 的要落回快照；不含的必须"文件缺失"，绝不读外部真文件
-    outside = tmp_path / "live-repo" / "secret.md"
-    outside.parent.mkdir(parents=True)
-    outside.write_text("线上文件内容（绝不允许出现在卷宗）", encoding="utf-8")
-    base = _art(tmp_path)
-    prop = _proposal(["不需要过度防御！！"])
-    prop["response"]["anchors"] = [
-        {"file": str(tmp_path / "live-repo" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"),
-         "line": 3, "note": "含 .pev 的绝对路径→剥前缀回快照"},
-        {"file": str(outside), "line": 1, "note": "不含 .pev 的绝对路径→缺失"}]
-    out = build_case(prop, "case-abs", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
-                     _graph(), base, {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    b = (out / "behavior.md").read_text(encoding="utf-8")
-    assert "不实现保存、删除、防重放" in b          # 绝对路径剥 .pev 后命中快照
-    assert "线上文件内容" not in b                  # 绝不读快照外
-    assert "文件缺失" in b
-    assert "### proj-a/.pev/r1/module/output/M1/m.md:3" in b   # 解析成功的标题=快照相对路径(含档名)
-
-def test_anchor_cross_project_resolved(tmp_path):
-    # 种子档 proj-b 无快照，锚点文件在 proj-a 档 → 跨档后缀命中（评审 I-2）
-    base = _art(tmp_path)
-    prop = _proposal(["不需要过度防御！！"])
-    prop["response"]["anchors"] = [{"file": "M1/m.md", "line": 3, "note": "短路径"}]
-    out = build_case(prop, "case-xp", "proj-b", _events(), {"sessions": ["s1"], "edges": []},
-                     _graph(), base, {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    assert "不实现保存、删除、防重放" in (out / "behavior.md").read_text(encoding="utf-8")
-
-def test_anchor_glob_chars_no_crash_no_wrong_match(tmp_path):
-    # LLM 给含 **/* 的路径：不崩、不通配误配（评审 I-5）
-    prop = _proposal(["不需要过度防御！！"])
-    prop["response"]["anchors"] = [{"file": ".pev/**/M1/m.md", "line": 3, "note": "x"}]
-    out = build_case(prop, "case-glob", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
-                     _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    assert "文件缺失" in (out / "behavior.md").read_text(encoding="utf-8")
 
 def test_intent_first_typed_is_min_line_no(tmp_path):
     # 评审 I-3：首条指令按行号取最小，不受 uuid 排序影响

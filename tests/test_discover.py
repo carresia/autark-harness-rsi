@@ -402,3 +402,21 @@ def test_analysis_cache_invalidates_when_prompt_content_changes(tmp_path):
     cache.put("h1", {"acknowledged": True}, prompt="旧材料")
     assert cache.get("h1", prompt="旧材料") == {"acknowledged": True}
     assert cache.get("h1", prompt="新材料——文档选取变了") is None   # 材料变化 → 未命中
+
+
+def test_candidate_docs_come_only_from_declared_artifact_root(tmp_path):
+    # 产物候选范围取自根目录声明（对象卡 artifacts 或 skill 说明书）：声明 docs 就只在 docs 之下找，
+    # 不再写死 .pev
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 这个设计很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    under = art / "docs" / "r1" / "module" / "output" / "M1" / "m.md"
+    under.parent.mkdir(parents=True)
+    under.write_text("声明根目录下的正文\n")
+    stray = art / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    stray.parent.mkdir(parents=True)
+    stray.write_text("声明之外的正文\n")
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                           project="proj-a", artifact_root="docs/")
+    assert [x["content"] for x in pkts[0]["file_contents"]] == ["1|声明根目录下的正文"]
+    assert pkts[0]["artifact_root"] == "docs"

@@ -3,6 +3,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from collector.evidence import resolve_snapshot_anchor as _resolve_anchor
+
 _SEV_ORDER = {"severe": 0, "high": 1, "normal": 2}
 
 
@@ -89,35 +91,6 @@ def _write_intent(case_dir, cev, seed) -> None:
     for e in acc:
         lines.append(f"- {e.get('ts')}：{e['payload'].get('text')}")
     (case_dir / "intent.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _resolve_anchor(artifacts_base: Path, rel: str) -> Optional[Path]:
-    """锚点解析三原则（评审 I-1/I-2/I-5）：只在快照内、跨档搜索、字面路径。
-
-    - 绝对路径：含 /.pev/ 的剥前缀落回快照；不含的一律判缺失，**绝不读快照外文件**
-    - 通配元字符（*?[]）：按字面处理，不做 glob 匹配（防 ValueError/误配）
-    - 解析顺序：各档原样相对路径 → 各档全库路径字面后缀匹配
-    """
-    if not rel:
-        return None
-    if rel.startswith("/") or "\\\\" in rel[:3]:
-        idx = rel.find("/.pev/")
-        if idx == -1:
-            return None
-        rel = ".pev/" + rel[idx + len("/.pev/"):]
-    rel = rel.lstrip("/")
-    projs = sorted(p for p in artifacts_base.iterdir() if p.is_dir()) \
-        if artifacts_base.is_dir() else []
-    for proj in projs:
-        cand = proj / rel
-        if cand.is_file():
-            return cand
-    needle = "/" + rel
-    for proj in projs:
-        for f in proj.rglob("*"):
-            if f.is_file() and str(f).endswith(needle):
-                return f
-    return None
 
 
 def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifacts_root) -> None:
