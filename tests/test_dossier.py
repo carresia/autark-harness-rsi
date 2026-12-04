@@ -136,3 +136,44 @@ def test_lag_negative_filtered(tmp_path):
                      {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
     d = (out / "discovery.md").read_text(encoding="utf-8")
     assert "晚于纠编" not in d and "晚于纠偏 -" not in d and "晚于纠偏" not in d
+
+
+def test_behavior_includes_evidence_record_when_present(tmp_path):
+    # 2026-12-04 证据挑选修订：behavior.md 要能看到选材怎么选的，不新增第六个文件
+    prop = _proposal(["不需要过度防御！！"])
+    prop["evidence"] = {
+        "status": "选材",
+        "candidates": ["M1/module-design.md", "M2/module-design.md"],
+        "selected": ["M1/module-design.md"],
+        "quote_hits": [{"path": "M1/module-design.md", "line": 14, "quote": "这是用户明确接受的代价"}],
+        "direct_reason": {"M1/module-design.md": "产物编号 M1",
+                         "M2/module-design.md": "产物编号 M2"},
+        "select_reason": "候选 8 份超出名额 3，按行为记录里点到的模块挑了 M1/M3/M6",
+        "select_rejected": [],
+        "unselected": ["M2/module-design.md", "M4/module-design.md", "M5/module-design.md",
+                       "M7/module-design.md", "README.md"],
+        "read_failed": [],
+    }
+    out = build_case(prop, "case-evidence", "proj-a", _events(),
+                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
+                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
+    b = (out / "behavior.md").read_text(encoding="utf-8")
+    assert "证据来源与选取记录" in b
+    assert "选材" in b
+    assert "候选 8 份超出名额 3" in b
+    assert "候选目录：M1/module-design.md、M2/module-design.md" in b
+    assert "选中文档：M1/module-design.md" in b
+    assert "确定性命中 M2/module-design.md" in b
+    assert "确定性选中" not in b                # 未选中的直接命中不能写成已选中
+    assert "M2/module-design.md" in b          # 未选的候选可追溯
+    assert "这是用户明确接受的代价" in b         # 引文命中记录可追溯
+
+
+def test_behavior_without_evidence_notes_missing_record(tmp_path):
+    # 没有 evidence 字段（旧调用方式）时不报错，章节仍出现但标注"无选材记录"
+    out = build_case(_proposal(["不需要过度防御！！"]), "case-no-evidence", "proj-a", _events(),
+                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
+                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
+    b = (out / "behavior.md").read_text(encoding="utf-8")
+    assert "## 证据来源与选取记录" in b
+    assert "无选材记录" in b

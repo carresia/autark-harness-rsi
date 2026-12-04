@@ -2,6 +2,7 @@
 
 配置文件是程序的一部分：仓库根 `config.yaml`（gitignore，key 由用户自填；模板见 config.example.yaml）。
 """
+import hashlib
 import json
 import os
 import urllib.error
@@ -110,10 +111,19 @@ class DeepSeekClient:
 
 
 class AnalysisCache:
-    def __init__(self, data_dir: Path):
-        self.path = data_dir / "analysis-cache.jsonl"
+    """JSONL 响应缓存，默认用于分析；选材通过独立 filename 使用同一实现。
+
+    2026-12-04 起分析缓存键 = packet hash + 实际发出提示词的内容指纹。
+
+    提示词内容变了（选中的文档不同、行为记录不同等）→ 指纹变 → 自动判定未命中、
+    重新调用；提示词没变 → 零调用。旧缓存行没有 prompt_fp 字段时，视为与任何新
+    提示词都不匹配（不会误命中旧版本的回答）。
+    """
+
+    def __init__(self, data_dir: Path, filename: str = "analysis-cache.jsonl"):
+        self.path = data_dir / filename
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._index: dict = {}
+        self._index: dict = {}          # hash -> {"prompt_fp": str, "response": dict}
         if self.path.is_file():
             for line in self.path.open():
                 try:
@@ -121,24 +131,40 @@ class AnalysisCache:
                 except (json.JSONDecodeError, ValueError):
                     continue
                 if isinstance(row, dict) and "hash" in row:
-                    self._index[row["hash"]] = row.get("response")
+                    self._index[row["hash"]] = {
+                        "prompt_fp": row.get("prompt_fp"), "response": row.get("response")}
 
-    def get(self, packet_hash: str) -> Optional[dict]:
-        return self._index.get(packet_hash)
+    @staticmethod
+    def fingerprint(prompt: str) -> str:
+        return hashlib.md5(prompt.encode("utf-8")).hexdigest()
 
-    def put(self, packet_hash: str, response: dict) -> None:
-        self._index[packet_hash] = response
+    def get(self, packet_hash: str, prompt: Optional[str] = None) -> Optional[dict]:
+        """prompt 省略时只按 hash 查（供选材等单哈希键缓存使用）。
+        prompt 给出时必须指纹一致才算命中——这是分析材料变化自动失效的唯一判据。"""
+        row = self._index.get(packet_hash)
+        if row is None:
+            return None
+        if prompt is None:
+            return row.get("response")
+        if row.get("prompt_fp") == self.fingerprint(prompt):
+            return row.get("response")
+        return None
+
+    def put(self, packet_hash: str, response: dict, prompt: str = "") -> None:
+        fp = self.fingerprint(prompt)
+        self._index[packet_hash] = {"prompt_fp": fp, "response": response}
         with self.path.open("a") as f:
-            f.write(json.dumps({"hash": packet_hash, "response": response},
+            f.write(json.dumps({"hash": packet_hash, "prompt_fp": fp, "response": response},
                                ensure_ascii=False) + "\n")
 
 
 def analyze_packet(packet: dict, client, cache: AnalysisCache) -> dict:
-    cached = cache.get(packet["hash"])
+    from collector.discover import render_prompt      # 延迟导入避免环
+    prompt = render_prompt(packet)
+    cached = cache.get(packet["hash"], prompt=prompt)
     if cached is not None:
         return cached
-    from collector.discover import render_prompt      # 延迟导入避免环
-    messages = [{"role": "user", "content": render_prompt(packet)}]
+    messages = [{"role": "user", "content": prompt}]
     raw = client.chat(messages)
     text = raw.strip()
     if text.startswith("```"):
@@ -151,6 +177,6 @@ def analyze_packet(packet: dict, client, cache: AnalysisCache) -> dict:
     except (json.JSONDecodeError, ValueError):
         return {"error": raw[:500]}
     if isinstance(response, dict):
-        cache.put(packet["hash"], response)
+        cache.put(packet["hash"], response, prompt=prompt)
         return response
     return {"error": raw[:500]}

@@ -93,13 +93,13 @@ from collector.llm import DeepSeekClient
 OK_JSON = _json.dumps({"acknowledged": True, "is_defect": True, "severity": "high",
                        "summary": "s", "anchors": [], "verdict_quotes": []})
 
-def _seed(data_dir, cfg=True):
+def _seed(data_dir, cfg=True, text="不需要过度防御！！"):
     arch = data_dir / "archive" / "proj-a"; arch.mkdir(parents=True)
     (arch / "s1.jsonl").write_text("".join(_json.dumps(l, ensure_ascii=False) + "\n" for l in [
         {"type": "meta", "mode": "primary", "sessionId": "s1"},
         {"type": "user", "timestamp": "2026-11-28T10:00:00.000Z",
          "cwd": "/Users/tester/project/proj-a", "uuid": "u1", "origin": {"kind": "human"},
-         "message": {"role": "user", "content": "不需要过度防御！！"}}]))
+         "message": {"role": "user", "content": text}}]))
     art = data_dir / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "iterations"
     art.mkdir(parents=True)
     (art / "01-artifact.json").write_text(_json.dumps({"decisions": []}))
@@ -131,6 +131,78 @@ def test_distill_writes_dossier_and_idempotent(tmp_path, capsys, monkeypatch):
     out2 = capsys.readouterr().out
     assert rc2 == 0 and "LLM 调用 0 次" in out2 and "事件新增 0" in out2
     assert {p.name: p.read_bytes() for p in case_dir.iterdir()} == before
+
+
+def _distill_args(targets, data, cfg_file, *extra):
+    return ["distill", "--skill", "test-skill", "--targets-dir", str(targets),
+            "--data-dir", str(data), "--config", str(cfg_file), *extra]
+
+
+def test_distill_selects_documents_and_reuses_both_caches(tmp_path, capsys, monkeypatch):
+    # 防倒退：CLI 若不传选材客户端/缓存，或 --reanalyze 误清选材缓存，这里会多发请求。
+    targets, data, cfg_file = tmp_path / "t", tmp_path / "d", tmp_path / "config.yaml"
+    write_card(targets, workdirs=["/Users/tester/project/proj-a"])
+    _seed(data, text="M1 M2 M3 M4 都很蠢！！")
+    for mid in ("M1", "M2", "M3", "M4"):
+        doc = data / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text(f"# {mid}\n正文\n")
+
+    prompts = []
+    def fake_chat(self, msgs):
+        prompt = msgs[-1]["content"]
+        prompts.append(prompt)
+        if "的选材员" in prompt:
+            return _json.dumps({"selected": [".pev/r1/module/output/M2/m.md"],
+                                "reason": "与质疑直接相关"}, ensure_ascii=False)
+        return OK_JSON
+    monkeypatch.setattr(DeepSeekClient, "chat", fake_chat)
+
+    rc = main(_distill_args(targets, data, cfg_file))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "LLM 调用 2 次（选材 1 次，分析 1 次" in out
+    assert len(prompts) == 2
+    case_dir = next((data / "cases" / "proj-a").iterdir())
+    behavior = (case_dir / "behavior.md").read_text()
+    assert "定位结果：选材" in behavior and "与质疑直接相关" in behavior
+
+    rc = main(_distill_args(targets, data, cfg_file))
+    out = capsys.readouterr().out
+    assert rc == 0 and "LLM 调用 0 次" in out
+    assert "缓存命中：选材 1 次，分析 1 次" in out
+    assert len(prompts) == 2
+
+    rc = main(_distill_args(targets, data, cfg_file, "--reanalyze"))
+    out = capsys.readouterr().out
+    assert rc == 0 and "LLM 调用 1 次（选材 0 次，分析 1 次" in out
+    assert "缓存命中：选材 1 次，分析 0 次" in out
+    assert len(prompts) == 3
+
+
+def test_distill_reports_new_analysis_when_selected_content_changes(tmp_path, capsys, monkeypatch):
+    # 防倒退：同一条纠偏的文档正文变了，不能仅因 packet hash 不变就报告缓存命中。
+    targets, data, cfg_file = tmp_path / "t", tmp_path / "d", tmp_path / "config.yaml"
+    write_card(targets, workdirs=["/Users/tester/project/proj-a"])
+    _seed(data, text="不需要过度防御！！ .pev/r1/module/output/M1/m.md 这里写错了")
+    doc = data / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("# M1\n旧正文\n")
+
+    calls = {"n": 0}
+    def fake_chat(self, msgs):
+        calls["n"] += 1
+        return OK_JSON
+    monkeypatch.setattr(DeepSeekClient, "chat", fake_chat)
+
+    assert main(_distill_args(targets, data, cfg_file)) == 0
+    capsys.readouterr()
+    doc.write_text("# M1\n新正文——必须重新分析\n")
+    assert main(_distill_args(targets, data, cfg_file)) == 0
+    out = capsys.readouterr().out
+    assert calls["n"] == 2
+    assert "LLM 调用 1 次（选材 0 次，分析 1 次" in out
+    assert "缓存命中：选材 0 次，分析 0 次" in out
 
 def test_distill_without_llm_config_fails(tmp_path, capsys):
     targets, data = tmp_path / "t", tmp_path / "d"

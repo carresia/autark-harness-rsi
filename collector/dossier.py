@@ -156,7 +156,37 @@ def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifact
                       f"  decision：{p['decision']}", f"  context：{p['context']}"]
     if not matched:
         lines.append("（案内无引文命中的 decision）")
+    lines += _evidence_section(proposal.get("evidence"))
     (case_dir / "behavior.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _evidence_section(evidence: Optional[dict]) -> List[str]:
+    """证据来源与选取记录（2026-12-04 证据挑选修订）：
+    这条纠偏的产出证据是怎么选出来的——确定性命中/选材调用挑的/关联不确定，
+    选中了什么、没选什么、读取失败了什么，供人工核对取舍是否合理。"""
+    lines = ["", "## 证据来源与选取记录"]
+    if not evidence:
+        lines.append("（无选材记录——未声明产物快照根目录）")
+        return lines
+    status = evidence.get("status", "未知")
+    lines.append(f"- 定位结果：{status}")
+    lines.append(f"- 候选目录：{'、'.join(evidence.get('candidates') or []) or '无'}")
+    lines.append(f"- 选中文档：{'、'.join(evidence.get('selected') or []) or '无'}")
+    for h in evidence.get("quote_hits") or []:
+        lines.append(f"  - 引文命中 {h['path']}:{h['line']}：「{h['quote']}」")
+    for path, reason in (evidence.get("direct_reason") or {}).items():
+        lines.append(f"  - 确定性命中 {path}：{reason}")
+    if evidence.get("select_reason"):
+        lines.append(f"- 选材调用理由：{evidence['select_reason']}")
+    if evidence.get("select_rejected"):
+        lines.append(f"- 选材返回但候选目录里没有的路径（已丢弃）：{', '.join(evidence['select_rejected'])}")
+    if evidence.get("unselected"):
+        lines.append(f"- 候选但未选中：{', '.join(evidence['unselected'])}")
+    if evidence.get("read_failed"):
+        lines.append(f"- 读取失败：{', '.join(evidence['read_failed'])}")
+    if status == "关联不确定":
+        lines.append("- 本条纠偏的产出关联未能确定，上方若存在 anchors 需额外人工核对")
+    return lines
 
 
 def _write_discovery(case_dir, proposal, cev, cluster, graph, seed) -> None:

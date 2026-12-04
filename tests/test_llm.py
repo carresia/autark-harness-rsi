@@ -46,3 +46,33 @@ def test_extract_usage_reads_total_tokens():
     from collector.llm import extract_usage
     assert extract_usage({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 23, "total_tokens": 123}}) == 123
     assert extract_usage({"choices": []}) == 0                   # 无 usage 字段按 0
+
+
+def test_cache_invalidates_when_packet_content_changes(tmp_path):
+    # 拍板点 4：同一 hash，材料（file_contents/behavior_text 等）变了 → render_prompt
+    # 产出的实际提示词变了 → 指纹不同 → 不命中旧缓存，必须重新调用
+    cache = AnalysisCache(tmp_path)
+    c1 = FakeClient(OK_JSON)
+    pkt_v1 = {"hash": "h-same", "session_id": "s1", "text": "x", "file_contents": []}
+    analyze_packet(pkt_v1, c1, cache)
+    assert c1.calls == 1
+
+    c2 = FakeClient(OK_JSON)
+    pkt_v1_again = {"hash": "h-same", "session_id": "s1", "text": "x", "file_contents": []}
+    analyze_packet(pkt_v1_again, c2, cache)
+    assert c2.calls == 0                      # 材料没变 → 零调用
+
+    c3 = FakeClient(OK_JSON)
+    pkt_v2 = {"hash": "h-same", "session_id": "s1", "text": "x",
+              "file_contents": [{"path": "M1/m.md", "content": "1|新内容"}]}
+    analyze_packet(pkt_v2, c3, cache)
+    assert c3.calls == 1                      # 同 hash 但材料变了 → 必须重新调用
+
+
+def test_cache_get_without_prompt_uses_hash_only(tmp_path):
+    # 选材等单哈希键缓存不传 prompt；分析缓存必须传 prompt 校验材料指纹
+    cache = AnalysisCache(tmp_path)
+    cache.put("h1", {"a": 1}, prompt="任意提示词")
+    assert cache.get("h1") == {"a": 1}                    # 不传 prompt：按 hash 直接给出
+    assert cache.get("h1", prompt="别的提示词") is None     # 传了 prompt 但指纹不符：不命中
+    assert cache.get("h1", prompt="任意提示词") == {"a": 1}  # 指纹相符：命中

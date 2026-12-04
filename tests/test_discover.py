@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from collector.discover import correction_tier, collect_packets, judge_packets
 from collector.extract import parse_session_file
@@ -70,56 +73,332 @@ def test_judge_respects_daily_token_limit(tmp_path):
     assert [p["established"] for p in props] == [False, False]
     assert "token" in str(props[0]["response"]) and "限额" in str(props[0]["response"])
 
-def test_collect_packets_feeds_phase_outputs(tmp_path):
-    # 会话提到 module 阶段路径；快照里有该阶段 output 文档 → 包内应带行号化内容
+def test_collect_packets_literal_path_found_without_calling_model(tmp_path):
+    # 用户原话里直接给了文件路径 → 确定性命中，不调用选材模型（candidate <= budget）
     p = make_session(tmp_path, WD, "sid00001")
-    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
-    add_assistant(p, [{"type": "text", "text": "你说得对"}])
-    with p.open("a") as f:
-        f.write(json.dumps({"type": "assistant", "timestamp": "2026-11-28T11:01:00.000Z",
-                            "message": {"role": "assistant", "content": [
-                                {"type": "text", "text": "见 .pev/r1/module/output/M1/m.md"}]}},
-                           ensure_ascii=False) + "\n")
+    add_user_typed(p, "不需要过度防御！！ .pev/r1/module/output/M1/m.md 这里写错了", line_uuid="u1")
     art = tmp_path / "art" / "proj-a"
     doc = art / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
     doc.parent.mkdir(parents=True)
     doc.write_text("第1行\n第2行 错误产出\n第3行\n", encoding="utf-8")
+
+    class ShouldNotBeCalled:
+        def chat(self, messages):
+            raise AssertionError("确定性命中时不应调用选材模型")
+
     pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
-                                   project="proj-a")
+                                   project="proj-a", select_client=ShouldNotBeCalled())
     assert len(pkts) == 1
     fc = {x["path"]: x["content"] for x in pkts[0]["file_contents"]}
     assert ".pev/r1/module/output/M1/m.md" in fc
-    assert "2|" in fc[".pev/r1/module/output/M1/m.md"]      # 带行号
+    assert "2|" in fc[".pev/r1/module/output/M1/m.md"]      # 带行号，未截断
+    assert pkts[0]["evidence"]["status"] == "确定性"
 
-def test_phase_outputs_prefer_frequent_key(tmp_path):
-    # module 提 3 次、api 提 1 次；cap=1 时必须取 module 的文件（频次优先）
+
+def test_collect_packets_quote_locates_doc_line(tmp_path):
+    # 用户原话用引号逐字引用文档某一行 → 按引文定位，记录命中行号
     p = make_session(tmp_path, WD, "sid00001")
-    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
-    with p.open("a") as f:
-        for _ in range(3):
-            f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-                {"type": "text", "text": "改 .pev/r1/module/output/M1/m.md"}]}},
-                               ensure_ascii=False) + "\n")
-        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "也看 .pev/r1/api/output/C1/c.md"}]}},
-                           ensure_ascii=False) + "\n")
+    add_user_typed(p, '用户说"这是用户明确接受的代价" - 错误！', line_uuid="u1")
     art = tmp_path / "art" / "proj-a"
-    for rel in (".pev/r1/module/output/M1/m.md", ".pev/r1/api/output/C1/c.md"):
-        d = art / rel; d.parent.mkdir(parents=True); d.write_text("x\n", encoding="utf-8")
-    from collector.discover import _phase_outputs
-    got = _phase_outputs(p, tmp_path / "art", "proj-a", max_files=1)
-    assert [x["path"] for x in got] == [".pev/r1/module/output/M1/m.md"]
+    doc = art / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("第1行\n这是用户明确接受的代价\n第3行\n", encoding="utf-8")
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a")
+    assert len(pkts) == 1
+    ev = pkts[0]["evidence"]
+    assert ev["status"] == "确定性"
+    assert ev["quote_hits"][0]["path"] == ".pev/r1/module/output/M1/m.md"
+    assert ev["quote_hits"][0]["line"] == 2
 
-def test_phase_outputs_fallback_across_projects(tmp_path):
-    # 本档（proj-b）无快照，回落到其他档找到同名阶段
+
+def test_collect_packets_product_id_locates_dir(tmp_path):
+    # 用户原话点了产物编号 M1 → 命中该编号目录下的文档
     p = make_session(tmp_path, WD, "sid00001")
-    add_user_typed(p, "不需要过度防御！！", line_uuid="u1")
-    with p.open("a") as f:
-        f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
-            {"type": "text", "text": "审 .pev/r1/module/output/M1/m.md"}]}},
-                           ensure_ascii=False) + "\n")
-    d = tmp_path / "art" / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
-    d.parent.mkdir(parents=True); d.write_text("第1行\n", encoding="utf-8")
-    from collector.discover import _phase_outputs
-    got = _phase_outputs(p, tmp_path / "art", "proj-b")          # proj-b 无快照
-    assert [x["path"] for x in got] == [".pev/r1/module/output/M1/m.md"]
+    add_user_typed(p, "M1 这个设计很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    doc = art / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("第1行\n", encoding="utf-8")
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a")
+    fc = {x["path"] for x in pkts[0]["file_contents"]}
+    assert ".pev/r1/module/output/M1/m.md" in fc
+
+
+
+
+def test_same_relative_path_in_two_projects_keeps_distinct_content(tmp_path):
+    # 防倒退：跨档候选不能因相对路径相同而互相覆盖，否则会把别项目正文喂给本案。
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 这个设计很蠢！！", line_uuid="u1")
+    art = tmp_path / "art"
+    rel = ".pev/r1/module/output/M1/m.md"
+    for project, body in (("proj-a", "当前项目正文"), ("proj-b", "其他项目正文")):
+        doc = art / project / rel
+        doc.parent.mkdir(parents=True)
+        doc.write_text(body + "\n")
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=art, project="proj-a")
+    contents = {x["path"]: x["content"] for x in pkts[0]["file_contents"]}
+    assert contents[rel] == "1|当前项目正文"
+    assert contents[f"proj-b/{rel}"] == "1|其他项目正文"
+
+def test_product_ids_adjacent_to_chinese_are_extracted():
+    # 防倒退：Unicode \b 把中文和 ASCII 字母都当字字符，"把M1改了"会漏掉 M1。
+    from collector.discover import _extract_product_ids
+    assert _extract_product_ids("把M1改了；这个M2设计很蠢；XM3 与 M4-C2") == ["M1", "M2", "M4"]
+
+def test_collect_packets_over_budget_calls_select_model(tmp_path):
+    # 确定性候选超过名额 → 调选材模型，只接受模型选中且在候选内的路径
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        d = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        d.parent.mkdir(parents=True)
+        d.write_text(f"# {mid}\n正文\n", encoding="utf-8")
+
+    class FakeSelect:
+        def __init__(self):
+            self.calls = 0
+        def chat(self, messages):
+            self.calls += 1
+            return json.dumps({"selected": [".pev/r1/module/output/M2/m.md"],
+                               "reason": "测试选材"}, ensure_ascii=False)
+
+    sel = FakeSelect()
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a", doc_budget=2, select_client=sel)
+    assert sel.calls == 1
+    fc = {x["path"] for x in pkts[0]["file_contents"]}
+    assert fc == {".pev/r1/module/output/M2/m.md"}
+    ev = pkts[0]["evidence"]
+    assert ev["status"] == "选材"
+    assert ev["select_reason"] == "测试选材"
+    assert ev["selected"] == [".pev/r1/module/output/M2/m.md"]
+    assert set(ev["candidates"]) == {".pev/r1/module/output/M1/m.md",
+                                     ".pev/r1/module/output/M2/m.md",
+                                     ".pev/r1/module/output/M3/m.md"}
+    assert set(ev["unselected"]) == {".pev/r1/module/output/M1/m.md",
+                                     ".pev/r1/module/output/M3/m.md"}
+
+
+
+def test_duplicate_selected_paths_do_not_consume_budget(tmp_path):
+    # 防倒退：["M2", "M2", "M1"] 在名额 2 下应选 M2+M1，而不是把 M2 喂两遍。
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        doc = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text(f"# {mid}\n")
+
+    class DuplicateSelect:
+        def chat(self, messages):
+            return json.dumps({"selected": [
+                ".pev/r1/module/output/M2/m.md", ".pev/r1/module/output/M2/m.md",
+                ".pev/r1/module/output/M1/m.md"], "reason": "重复返回"})
+
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                           project="proj-a", doc_budget=2, select_client=DuplicateSelect())
+    assert [x["path"] for x in pkts[0]["file_contents"]] == [
+        ".pev/r1/module/output/M2/m.md", ".pev/r1/module/output/M1/m.md"]
+
+def test_collect_packets_select_rejects_path_outside_candidates(tmp_path):
+    # 选材模型编造候选外的路径 → 丢弃并记录，不进入 file_contents
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        d = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        d.parent.mkdir(parents=True)
+        d.write_text(f"# {mid}\n正文\n", encoding="utf-8")
+
+    class FabricatingSelect:
+        def chat(self, messages):
+            return json.dumps({"selected": [".pev/r1/module/output/M9/fake.md"],
+                               "reason": "编造"}, ensure_ascii=False)
+
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a", doc_budget=2,
+                                   select_client=FabricatingSelect())
+    assert pkts[0]["file_contents"] == []
+    assert pkts[0]["evidence"]["status"] == "关联不确定"
+    assert pkts[0]["evidence"]["select_rejected"] == [".pev/r1/module/output/M9/fake.md"]
+
+
+
+def test_non_string_selection_degrades_without_crashing_evidence_report(tmp_path):
+    # 防倒退：模型返回 [null] 时不能进入 join() 让整次 distill 崩溃。
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        doc = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text(f"# {mid}\n")
+
+    class BadSelect:
+        def chat(self, messages):
+            return json.dumps({"selected": [None], "reason": "bad"})
+
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                           project="proj-a", doc_budget=2, select_client=BadSelect())
+    evidence = pkts[0]["evidence"]
+    assert evidence["status"] == "关联不确定"
+    assert evidence["select_rejected"] == []
+    from collector.dossier import _evidence_section
+    assert "选材调用失败" in "\n".join(_evidence_section(evidence))
+
+def test_collect_packets_no_candidate_marks_uncertain(tmp_path):
+    # 用户原话无字面线索，会话也没提过任何 .pev 阶段 → 关联不确定，不调模型
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "这个怎么这么复杂？？", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    art.mkdir(parents=True)
+
+    class ShouldNotBeCalled:
+        def chat(self, messages):
+            raise AssertionError("无候选时不应调用选材模型")
+
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                                   project="proj-a", select_client=ShouldNotBeCalled())
+    assert pkts[0]["file_contents"] == []
+    assert pkts[0]["evidence"]["status"] == "关联不确定"
+
+
+
+def test_phase_docs_order_is_stable_across_processes(tmp_path):
+    # 防倒退：set 遍历顺序若进入选材缓存键，相同材料跨进程会重复调用模型。
+    p = make_session(tmp_path, WD, "sid00001")
+    add_assistant(p, [{"type": "text", "text": "先看 .pev/r1/module/output/M1/m.md"}])
+    add_assistant(p, [{"type": "text", "text": "再看 .pev/r1/arch/output/A1/a.md"}],
+                  ts="2026-11-28T11:06:00.000Z")
+    art = tmp_path / "art"
+    for rel in (".pev/r1/module/output/M1/m.md", ".pev/r1/arch/output/A1/a.md"):
+        doc = art / "proj-a" / rel
+        doc.parent.mkdir(parents=True)
+        doc.write_text("正文\n")
+
+    script = """
+import json, sys
+from pathlib import Path
+from collector.discover import _session_phase_docs
+root = Path(sys.argv[2])
+docs = _session_phase_docs(Path(sys.argv[1]), root, "proj-a")
+print(json.dumps([str(d.relative_to(root / "proj-a")) for d in docs]))
+"""
+    outputs = []
+    for seed in ("1", "2"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = seed
+        run = subprocess.run([sys.executable, "-c", script, str(p), str(art)],
+                             cwd=Path(__file__).resolve().parent.parent,
+                             env=env, capture_output=True, text=True, check=True)
+        outputs.append(json.loads(run.stdout))
+    expected = [[".pev/r1/arch/output/A1/a.md", ".pev/r1/module/output/M1/m.md"]]
+    assert outputs == expected * 2
+
+def test_prior_behavior_skips_back_to_round_with_tool_use(tmp_path):
+    # 紧邻的上一回合只有纯文本、无工具调用 → 往前回看，取到有 Write 的那个回合
+    from collector.discover import _prior_behavior
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "第一句", ts="2026-11-28T11:00:00.000Z", line_uuid="u1")
+    add_assistant(p, [{"type": "tool_use", "id": "w1", "name": "Write",
+                       "input": {"file_path": "/tmp/render.py"}}],
+                 ts="2026-11-28T11:01:00.000Z")
+    add_user_typed(p, "继续", ts="2026-11-28T11:02:00.000Z", line_uuid="u2")
+    add_assistant(p, [{"type": "text", "text": "纯文本回应，无工具调用"}],
+                 ts="2026-11-28T11:03:00.000Z")
+    add_user_typed(p, "不需要过度防御！！", ts="2026-11-28T11:04:00.000Z", line_uuid="u3")
+    events = parse_session_file(p)
+    typed_lines = sorted(e["payload"]["line_no"] for e in events if e["kind"] == "user.typed")
+    corr_line = next(e["payload"]["line_no"] for e in events if e["kind"] == "user.correction")
+    text, note = _prior_behavior(p, typed_lines, corr_line)
+    assert "Write /tmp/render.py" in text
+    assert "纯文本回应" in text
+
+
+def test_prior_behavior_empty_when_first_message(tmp_path):
+    # 纠偏是会话第一条发言 → 行为记录为空，不报错
+    from collector.discover import _prior_behavior
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "不需要过度防御！！", ts="2026-11-28T11:00:00.000Z", line_uuid="u1")
+    events = parse_session_file(p)
+    typed_lines = sorted(e["payload"]["line_no"] for e in events if e["kind"] == "user.typed")
+    corr_line = next(e["payload"]["line_no"] for e in events if e["kind"] == "user.correction")
+    text, note = _prior_behavior(p, typed_lines, corr_line)
+    assert text == "" and "首条发言" in note
+
+
+def test_select_call_blocked_by_daily_token_limit(tmp_path):
+    # 选材调用遵守与分析调用相同的当日限额：已超限时不发请求，标"关联不确定"并记录原因
+    from collector.llm import UsageTracker
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        d = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        d.parent.mkdir(parents=True)
+        d.write_text(f"# {mid}\n正文\n", encoding="utf-8")
+
+    class ShouldNotBeCalled:
+        def chat(self, messages):
+            raise AssertionError("已超当日限额时不应调用选材模型")
+
+    usage = UsageTracker(tmp_path / "usage-dir")
+    usage.record_tokens(5_000_000)
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                           project="proj-a", doc_budget=2,
+                           select_client=ShouldNotBeCalled(),
+                           usage=usage, token_limit=5_000_000)
+    assert pkts[0]["file_contents"] == []
+    ev = pkts[0]["evidence"]
+    assert ev["status"] == "关联不确定"
+    assert "限额" in ev["select_reason"]
+
+
+def test_select_call_cache_hit_ignores_token_limit(tmp_path):
+    # 选材结果已缓存过 → 即使当日已超限也直接读缓存，不算"未命中"、不拦截
+    from collector.llm import AnalysisCache, UsageTracker
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "M1 M2 M3 都很蠢！！", line_uuid="u1")
+    art = tmp_path / "art" / "proj-a"
+    for mid in ("M1", "M2", "M3"):
+        d = art / ".pev" / "r1" / "module" / "output" / mid / "m.md"
+        d.parent.mkdir(parents=True)
+        d.write_text(f"# {mid}\n正文\n", encoding="utf-8")
+
+    select_cache = AnalysisCache(tmp_path, filename="select-cache.jsonl")
+    # 先用未超限的 usage 跑一次，把选材结果写入缓存
+    class FakeSelect:
+        def chat(self, messages):
+            return json.dumps({"selected": [".pev/r1/module/output/M2/m.md"],
+                               "reason": "测试选材"}, ensure_ascii=False)
+    collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                    project="proj-a", doc_budget=2, select_client=FakeSelect(),
+                    select_cache=select_cache)
+
+    # 再用已超限的 usage 跑一次，同样材料应该直接读缓存，不报错不拦截
+    class ShouldNotBeCalled:
+        def chat(self, messages):
+            raise AssertionError("缓存命中时不应再次调用")
+    usage = UsageTracker(tmp_path / "usage-dir-2")
+    usage.record_tokens(5_000_000)
+    pkts = collect_packets(parse_session_file(p), p, artifacts_root=tmp_path / "art",
+                           project="proj-a", doc_budget=2,
+                           select_client=ShouldNotBeCalled(), select_cache=select_cache,
+                           usage=usage, token_limit=5_000_000)
+    fc = {x["path"] for x in pkts[0]["file_contents"]}
+    assert fc == {".pev/r1/module/output/M2/m.md"}
+    assert pkts[0]["evidence"]["status"] == "选材"
+
+
+def test_analysis_cache_invalidates_when_prompt_content_changes(tmp_path):
+    # 拍板点 4：缓存键含实际提示词指纹——材料变了自动失效，材料不变零调用
+    from collector.llm import AnalysisCache
+    cache = AnalysisCache(tmp_path)
+    cache.put("h1", {"acknowledged": True}, prompt="旧材料")
+    assert cache.get("h1", prompt="旧材料") == {"acknowledged": True}
+    assert cache.get("h1", prompt="新材料——文档选取变了") is None   # 材料变化 → 未命中

@@ -136,22 +136,23 @@ def _distill(args) -> int:
 
     graph = build_graph(archive_root)
     cache = AnalysisCache(data_dir)
+    select_cache = AnalysisCache(data_dir, filename="select-cache.jsonl")
     if args.reanalyze:
-        cache._index.clear()
+        cache._index.clear()                 # 只强制重析；选材材料没变时仍复用缓存
 
-    packets, llm_calls, cache_hits = [], 0, 0
+    packets = []
+    stats = {"select_calls": 0, "analysis_calls": 0,
+             "select_cache_hits": 0, "analysis_cache_hits": 0}
     for proj_dir in proj_dirs:
         for f in sorted(proj_dir.glob("*.jsonl")):
-            packets.extend(collect_packets(load_events(conn, session_id=f.stem), f,
-                                           artifacts_root=data_dir / "artifacts",
-                                           project=proj_dir.name))
-    for pkt in packets:
-        if cache.get(pkt["hash"]) is not None:
-            cache_hits += 1
-        else:
-            llm_calls += 1
+            packets.extend(collect_packets(
+                load_events(conn, session_id=f.stem), f,
+                artifacts_root=data_dir / "artifacts", project=proj_dir.name,
+                select_client=client, select_cache=select_cache,
+                usage=usage, token_limit=config.daily_token_limit, stats=stats))
     proposals = judge_packets(packets, client, cache,
-                              usage=usage, token_limit=config.daily_token_limit)
+                              usage=usage, token_limit=config.daily_token_limit,
+                              stats=stats)
 
     fingerprint_cache = {}
     established = [p for p in proposals if p["established"]]
@@ -179,7 +180,11 @@ def _distill(args) -> int:
         built += 1
         print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")
 
-    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次（缓存命中 {cache_hits}；"
+    llm_calls = stats["select_calls"] + stats["analysis_calls"]
+    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次"
+          f"（选材 {stats['select_calls']} 次，分析 {stats['analysis_calls']} 次；"
+          f"缓存命中：选材 {stats['select_cache_hits']} 次，"
+          f"分析 {stats['analysis_cache_hits']} 次；"
           f"当日已用 {usage.tokens_today()}/{config.daily_token_limit} token）")
     print(f"立案 {len(established)}（新建 {built}）")
     notices = data_dir / "notices" / "severe.md"
