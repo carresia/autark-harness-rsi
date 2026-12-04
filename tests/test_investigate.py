@@ -125,6 +125,24 @@ def test_shared_whole_document_candidate_is_not_merge_evidence(tmp_path):
         assert len(_group(tmp_path, world, merger, name=f"w{n}")) == expected, locator
 
 
+def test_matching_theme_with_one_verdict_from_each_side_is_not_same_problem(tmp_path):
+    # 模型觉得两条纠偏“说的是同一类事”，各引一条裁决：这不构成“同一个问题”的证明。
+    # 2026-12-04 真实运行里模型就这样把 7 个会话的 19 条纠偏并成了一案（API 设计、PRD 验收、
+    # 模块设计混在一起）。能证明是同一个问题的，只有两边共有、且定位到行的同一处错误产出
+    world = _world([(A, 11, True, ()), (B, 22, True, ())], links=[(A, B)])
+    merger = FakeMerger({(_v(A11), _v(B22)): {"same_problem": True,
+                                              "evidence_ids": [_v(A11), _v(B22)],
+                                              "reason": "两条纠偏都反对硬删除的过度防御"}})
+    assert _hashes(_group(tmp_path, world, merger)) == [[A11], [B22]]
+
+    # 各自定位到同一份文档的不同行：也不是同一处错误产出
+    world = _world([(A, 11, True, (M1_53,)), (B, 22, True, (M1_53.replace(":53", ":62"),))], links=[(A, B)])
+    proposals, evidence, graph = world
+    both = [e["id"] for h in evidence for e in evidence[h] if e["kind"] == "error_output"]
+    merger = FakeMerger({(_v(A11), _v(B22)): {"same_problem": True, "evidence_ids": both, "reason": "同一类"}})
+    assert _hashes(_group(tmp_path, world, merger, name="lines")) == [[A11], [B22]]
+
+
 def test_unacknowledged_material_alone_never_opens_a_case(tmp_path):
     # 没认账的纠偏只能并入已有的案，自己不立案
     world = _world([(B, 8, False)])
@@ -359,6 +377,15 @@ def test_missing_constraint_needs_step_and_checked_rules():
     no_rules = _validate(_located(**base, root_cause={"rule_evidence_ids": [],
                                                       "explanation": "步骤 E-step 本应覆盖"}))
     assert no_rules["root_cause"]["status"] == "partial"
+
+
+def test_located_with_a_missing_evidence_list_is_downgraded():
+    # 模型一边报“已定位”，一边又列出缺的证据：自相矛盾时按低的算——补证清单只在根因未完全定位时
+    # 出现，报告状态和 P2 入口必须一致（真实运行里出现过“已定位 1 案、可进入 P2 0 案”）
+    result = _validate(_located(root_cause={"missing_evidence": ["没有证据显示原图曾被实际读取"]}))
+    assert result["root_cause"]["status"] == "partial"
+    assert "没有证据显示原图曾被实际读取" in result["root_cause"]["missing_evidence"]
+    assert result["status_sources"] == {"model": "located", "code": "partial"}
 
 
 def test_unknown_cause_category_cannot_be_located():

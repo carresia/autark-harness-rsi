@@ -1,7 +1,8 @@
 """问题调查：跨会话并案（FR-D6、CON-6）与根因调查校验（FR-D2/D5/D7）。
 
 并案：候选关联（显式引用会话编号、共享产物阶段路径）和“同一个会话”只负责召回；
-每一条边都由模型对照两边的证据目录确认，代码核对所引证据编号确实来自两侧，否则不并。
+每一条边都由模型对照两边的证据目录确认，代码要求它引出两边共有、且定位到行的同一处错误产出，
+否则不并——只各引一条用户裁决，或两边只是选中了同一份文档，都不算“同一个问题”。
 模型只判断和引用，不补写证据；并案结果按实际提示词指纹缓存，与选材、分析共用当日限额。
 """
 import hashlib
@@ -31,7 +32,7 @@ MERGE_PROMPT = """你是"个人 skill 进化平台"的并案审核员。下面�
 
 【判定规则】
 - same_problem：两条纠偏针对同一个错误产出或同一个错误行为才为 true。只是出自同一个会话、触碰同一批文档、提到同一个模块，但说的不是同一个错，不算。
-- evidence_ids：支持"同一个问题"的证据编号，必须逐字来自下面的目录。至少一条来自甲方，至少一条来自乙方；同一个编号两边都出现时，两边都算。拿不出这样的证据就不要并案。
+- evidence_ids：支持"同一个问题"的证据编号，必须逐字来自下面的目录。其中必须至少有一条是两边目录里都出现、并且定位到行（定位以“:行号”结尾）的错误产出——同一个编号在甲乙两边的目录里都有才算。只各引一条用户裁决，或者两边只是选中了同一份文档，都不算。拿不出这样的证据就不要并案。
 - reason：一两句话说明依据。
 
 【甲方证据目录】
@@ -148,16 +149,21 @@ def _merge_prompt(view_a: str, view_b: str) -> str:
 
 def _accepted_ids(resp: Optional[dict], ids_a: set, ids_b: set, kinds: Dict[str, str],
                   unlocated: set) -> Optional[List[str]]:
-    """模型说“同一个问题”时，核对它引的证据：编号必须存在、种类能支持并案、且两侧各有至少一条。
+    """模型说“同一个问题”时，核对它引的证据：编号必须存在、种类能支持并案。
 
-    没定位到行的“错误产出”不能当并案依据：它只是一份被选中的候选文档，或一个还没核实的
-    行为候选——两边都有它，只说明触碰了同一批文档（FR-D6：触碰同一批文档不能单独作为并案依据）。
+    能证明“同一个问题”的只有一种：两边目录里都有、并且定位到行的同一处错误产出（同一个编号）。
+    - 没定位到行的“错误产出”不算：它只是一份被选中的候选文档，或一个还没核实的行为候选，
+      两边都有它只说明触碰了同一批文档（FR-D6）。
+    - 只各引一条用户裁决也不算：那是模型对主题相近的判断。2026-12-04 真实运行里，模型凭这种
+      理由把 7 个会话的 19 条纠偏并成了一案。
     """
     if not isinstance(resp, dict) or resp.get("same_problem") is not True:
         return None
     asked = resp.get("evidence_ids") or []
     valid = [i for i in dict.fromkeys(asked) if isinstance(i, str)
              and (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS and i not in unlocated]
+    if not any(kinds.get(i) == "error_output" and i in ids_a and i in ids_b for i in valid):
+        return None
     if not (set(valid) & ids_a and set(valid) & ids_b):
         return None
     return valid
@@ -332,6 +338,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
 
     模型负责判断根因和起草；代码负责：
     - 核对每个证据编号（存在、种类相符），无效的丢弃并记进补证清单；
+    - 模型报“已定位”却同时列出了缺失证据时按部分定位算（补证清单只在根因未完全定位时出现）；
     - 核对裁决取代关系（取代者必须晚于被取代者），被取代的裁决不进入最终有效裁决；
     - 按时间戳和同会话行号排时间线；
     - 检查根因链是否每一环都有可核对引用、规则是否事发版本、缺少约束是否有步骤和检查范围。
@@ -390,6 +397,15 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
         complete = False
     explanation = root.get("explanation") if isinstance(root.get("explanation"), str) else ""
     model_missing = _strings(root.get("missing_evidence"))
+    # 认定“缺少约束”时，允许在 missing_evidence 里用步骤编号记下“本应覆盖该约束的步骤”——
+    # 那是对缺失约束的记录，不是缺环。其余的缺失项说明链条并不完整：模型报了已定位也按部分定位算。
+    step_now = chain["step_evidence_id"]
+    blocking_missing = [x for x in model_missing
+                        if not (resp.get("cause_category") == "missing_constraint"
+                                and step_now and step_now in x)]
+    if blocking_missing:
+        gaps.append("模型报了已定位，但同时又列出缺失的证据；按部分定位处理，缺失项见下：")
+        complete = False
     if category == "missing_constraint" and complete:
         step = chain["step_evidence_id"]
         if not (step in explanation or any(step in x for x in model_missing)):
