@@ -353,12 +353,19 @@ def _with_doc(base, sessions):
     doc.write_text("# M1\n| 全面禁令行 |\n")
 
 
+ANCHORED = _json.dumps({"acknowledged": True, "is_defect": True, "severity": "high", "summary": "s",
+                        "anchors": [{"file": ".pev/r1/module/output/M1/m.md", "line": 2, "note": "全面禁令行"}],
+                        "verdict_quotes": []})
+
+
 def test_distill_merges_same_problem_across_sessions_with_evidence(tmp_path, capsys):
-    # 两个会话质疑同一处错误产出、且都提到同一产物阶段：模型凭两侧共有的证据确认后才并成一案
+    # 两个会话质疑同一处错误产出（都定位到同一行）、且都提到同一产物阶段：
+    # 模型凭两侧共有的这处错误产出确认后才并成一案
     text = "M1 这里写错了！！ .pev/r1/module/output/M1/m.md"
     sessions = {"s1": _rich_session("s1", correction=text), "s2": _rich_session("s2", correction=text)}
     _with_doc(tmp_path, sessions)
-    rc, out, data = _run(tmp_path, FakeModel(), capsys=capsys)
+    model = FakeModel(analysis=ANCHORED)
+    rc, out, data = _run(tmp_path, model, capsys=capsys)
     assert rc == 0 and "并案 1 次" in out and "立案 1 案" in out
     (case_dir,) = (data / "cases" / "proj-a").iterdir()
     case = _json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
@@ -367,7 +374,7 @@ def test_distill_merges_same_problem_across_sessions_with_evidence(tmp_path, cap
     # 模型拿不出两侧共有的证据：候选信号不能单独决定并案，各自成案
     other = tmp_path / "again"
     _with_doc(other, sessions)
-    rc, out, _ = _run(other, FakeModel(merge_same_problem=False), capsys=capsys)
+    rc, out, _ = _run(other, FakeModel(merge_same_problem=False, analysis=ANCHORED), capsys=capsys)
     assert rc == 0 and "立案 2 案" in out
 
 
@@ -395,6 +402,38 @@ def test_distill_severe_case_writes_notice(tmp_path, capsys):
     assert rc == 0 and "severe 通知 →" in out
     notice = (data / "notices" / "severe.md").read_text(encoding="utf-8")
     assert "s1-000000" not in notice and "把用户没要求的内容写进了产出" in notice
+
+
+def test_distill_verifies_model_anchors_against_the_snapshot(tmp_path, capsys):
+    # 缺陷分析真的给出锚点时（2026-12-04 真实验收第一次运行就崩在这里——测试里的假回答一直是空锚点）：
+    # 能在快照里核对出行的进入证据目录；越界的、快照里没有文件的丢弃，并记进选材记录
+    anchored = _json.dumps({"acknowledged": True, "is_defect": True, "severity": "high", "summary": "s",
+                            "anchors": [
+                                {"file": ".pev/r1/module/output/M1/m.md", "line": 2, "note": "全面禁令"},
+                                {"file": ".pev/r1/module/output/M1/m.md", "line": 99, "note": "越界"},
+                                {"file": "M9/fake.md", "line": 1, "note": "快照里没有"},
+                                "不是字典的锚点"],
+                            "verdict_quotes": []})
+    text = "不需要过度防御！！ .pev/r1/module/output/M1/m.md 这里写错了"
+    write_card(tmp_path / "t", workdirs=[WD], artifacts=".pev")
+    _seed(tmp_path / "d", {"s1": _rich_session("s1", correction=text)})
+    doc = tmp_path / "d" / "artifacts" / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("# M1\n| 全面禁令行 |\n", encoding="utf-8")
+
+    rc, out, data = _run(tmp_path, FakeModel(analysis=anchored), capsys=capsys)
+    assert rc == 0 and "立案 1 案" in out
+    (case_dir,) = (data / "cases" / "proj-a").iterdir()
+    case = _json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    located = [e for e in case["evidence"] if e["kind"] == "error_output" and e.get("line") is not None]
+    assert [(e["path"], e["line"], e["note"]) for e in located] == [
+        ("proj-a/.pev/r1/module/output/M1/m.md", 2, "全面禁令")]
+    record, = case["selection"]
+    assert record["anchors_dropped"] == [{"file": ".pev/r1/module/output/M1/m.md", "line": 99, "note": "越界"},
+                                         {"file": "M9/fake.md", "line": 1, "note": "快照里没有"},
+                                         "不是字典的锚点"]
+    report = (case_dir / "report.md").read_text(encoding="utf-8")
+    assert "核对不上（已丢弃）：.pev/r1/module/output/M1/m.md:99、M9/fake.md:1、不是字典的锚点" in report
 
 
 def test_distill_without_llm_config_fails(tmp_path, capsys):

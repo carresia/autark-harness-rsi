@@ -194,7 +194,7 @@ def test_p2_entry_returns_only_located_with_verifiable_chain(tmp_path):
 
 
 def test_merged_session_recorded_with_its_merge_evidence_and_unrelated_session_left_out(tmp_path):
-    # 三个会话都质疑同一份文档：审计会话凭同一处错误产出并入，无关会话不并——报告和案卷里都没有它
+    # 三个会话都质疑同一份文档的同一行：审计会话凭这处错误产出并入，无关会话不并——报告和案卷里都没有它
     from pathlib import Path
     wd = Path("/Users/tester/project/proj-a")
     art = tmp_path / "art"
@@ -209,12 +209,14 @@ def test_merged_session_recorded_with_its_merge_evidence_and_unrelated_session_l
         evs = parse_session_file(p)
         events += evs
         packets += collect_packets(evs, p, artifacts_root=art, project="proj-a")
+        packets[-1]["anchors"] = [{"file": ".pev/r1/module/output/M1/m.md", "line": 1, "note": "全面禁令行"}]
     evidence = {pkt["hash"]: build_packet_evidence(pkt, events, [], art) for pkt in packets}
     by_hash = {pkt["hash"]: pkt for pkt in packets}
     sid_of = {pkt["hash"]: pkt["session_id"] for pkt in packets}
     verdict = {h: next(i["id"] for i in items if i["kind"] == "user_verdict") for h, items in evidence.items()}
     (h_seed, h_audit, h_other) = (next(h for h, s in sid_of.items() if s == sid) for sid in (S, B, E))
-    shared = next(i["id"] for i in evidence[h_seed] if i["kind"] == "error_output")
+    shared = next(i["id"] for i in evidence[h_seed]                 # 定位到行的同一处错误产出
+                  if i["kind"] == "error_output" and i.get("line") == 1)
     graph = {"sessions": {}, "edges": [{"a": x, "b": y, "signal": 3, "keys": [".pev/r1/module"]}
                                        for x, y in ((S, B), (S, E))]}
     merger = FakeMerger({tuple(sorted((verdict[h_seed], verdict[h_audit]))):

@@ -21,6 +21,7 @@ _VIEW_ORDER = {"user_verdict": 0, "error_output": 1, "skill_step": 2,
 _VIEW_TEXT_CAP = {"user_verdict": 1_200, "error_output": 600, "skill_step": 300,
                   "generation_action": 300, "skill_rule": 150}
 _VIEW_DEFAULT_CAP = 300
+_LOCATED_LINE_RE = re.compile(r":\d+$")      # 错误产出的定位以 “:行号” 结尾 = 已定位到行
 _VIEW_TOTAL_CAP = 4_000                   # 每一侧证据目录在并案提示词里的上限（字符）
 # 调查提示词：要能读到规则原文和裁决原文。收纳优先级 = 超出总量时谁先被略去（规则排在前面）。
 _INVEST_ORDER = {"user_verdict": 0, "skill_rule": 1, "error_output": 2,
@@ -145,13 +146,18 @@ def _merge_prompt(view_a: str, view_b: str) -> str:
     return MERGE_PROMPT.format(a=view_a, b=view_b)
 
 
-def _accepted_ids(resp: Optional[dict], ids_a: set, ids_b: set, kinds: Dict[str, str]) -> Optional[List[str]]:
-    """模型说“同一个问题”时，核对它引的证据：编号必须存在、种类能支持并案、且两侧各有至少一条。"""
+def _accepted_ids(resp: Optional[dict], ids_a: set, ids_b: set, kinds: Dict[str, str],
+                  unlocated: set) -> Optional[List[str]]:
+    """模型说“同一个问题”时，核对它引的证据：编号必须存在、种类能支持并案、且两侧各有至少一条。
+
+    没定位到行的“错误产出”不能当并案依据：它只是一份被选中的候选文档，或一个还没核实的
+    行为候选——两边都有它，只说明触碰了同一批文档（FR-D6：触碰同一批文档不能单独作为并案依据）。
+    """
     if not isinstance(resp, dict) or resp.get("same_problem") is not True:
         return None
     asked = resp.get("evidence_ids") or []
     valid = [i for i in dict.fromkeys(asked) if isinstance(i, str)
-             and (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS]
+             and (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS and i not in unlocated]
     if not (set(valid) & ids_a and set(valid) & ids_b):
         return None
     return valid
@@ -178,17 +184,21 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
     order = sorted(proposals or [], key=lambda p: _order_key(p, info))
     views = {h: _merge_view(items) for h, items in (evidence_by_hash or {}).items()}
     kinds: Dict[str, str] = {}
+    unlocated: set = set()
     ids_by_hash: Dict[str, set] = {}
     for h, items in (evidence_by_hash or {}).items():
         ids_by_hash[h] = {item.get("id") for item in items}
         for item in items:
             kinds[item.get("id")] = item.get("kind")
+            if (item.get("kind") == "error_output" and item.get("line") is None
+                    and not _LOCATED_LINE_RE.search(str(item.get("locator") or ""))):
+                unlocated.add(item.get("id"))
 
     def confirm(h1: str, h2: str) -> Optional[dict]:
         a, b = sorted((h1, h2))
         resp = _chat_json(MERGE_PREFIX, _merge_prompt(views[a], views[b]), client, cache,
                           usage, token_limit, stats, MERGE_PREFIX)
-        ids = _accepted_ids(resp, ids_by_hash[a], ids_by_hash[b], kinds)
+        ids = _accepted_ids(resp, ids_by_hash[a], ids_by_hash[b], kinds, unlocated)
         if ids is None:
             return None
         return {"a": a, "b": b, "evidence_ids": ids, "reason": str(resp.get("reason") or "")}

@@ -108,6 +108,23 @@ def test_same_error_output_merges_unacknowledged_audit_material(tmp_path):
     assert g["severities"] == ["high", "severe"]         # 组内最高严重度供通知使用
 
 
+def test_shared_whole_document_candidate_is_not_merge_evidence(tmp_path):
+    # 两边都“选中”了同一份文档、但都没定位到行：这只是触碰同一批文档，不能当并案依据（FR-D6）；
+    # 引用的是同一处定位到行的错误产出，才算“错误产出证明是同一个问题”
+    whole = "proj-a/.pev/r1/module/output/M1/module-design.md"
+    for n, (locator, extra, expected) in enumerate(((whole, {"line": None}, 2), (whole + ":53", {"line": 53}, 1))):
+        world = _world([(A, 11, True), (B, 22, True)], links=[(A, B)])
+        proposals, evidence, graph = world
+        shared = f"O-{locator}"
+        for h in evidence:
+            evidence[h] = [e for e in evidence[h] if e["kind"] != "error_output"] + [
+                {"id": shared, "kind": "error_output", "source": "产物快照", "locator": locator,
+                 "text": "错误产出", **extra}]
+        merger = FakeMerger({(_v(A11), _v(B22)): {"same_problem": True, "evidence_ids": [shared],
+                                                  "reason": "同一份文档"}})
+        assert len(_group(tmp_path, world, merger, name=f"w{n}")) == expected, locator
+
+
 def test_unacknowledged_material_alone_never_opens_a_case(tmp_path):
     # 没认账的纠偏只能并入已有的案，自己不立案
     world = _world([(B, 8, False)])

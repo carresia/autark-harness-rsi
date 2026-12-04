@@ -9,6 +9,7 @@ from typing import List, Optional
 from collector.archive import ArchiveError, WorkdirStats, archive_workdir
 from collector.artifacts import SnapshotError, snapshot_artifacts
 from collector.card import CardError, load_card
+from collector.evidence import read_snapshot_lines
 from collector.scope import discover_workdirs, since_cutoff, sessions_in_scope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -126,7 +127,7 @@ def _group_rules(group: dict, rules_of: dict) -> list:
 def _distill(args) -> int:
     from collector.discover import collect_packets, judge_packets
     from collector.dossier import STATUS_LABEL, build_case, p2_eligible_cases, write_case_index, write_severe_notices
-    from collector.evidence import build_evidence_catalog, build_packet_evidence, read_snapshot_lines
+    from collector.evidence import build_evidence_catalog, build_packet_evidence
     from collector.extract import parse_session_file
     from collector.fingerprint import resolve_fingerprint
     from collector.investigate import group_same_problem, investigate_group
