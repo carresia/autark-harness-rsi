@@ -1,122 +1,276 @@
-from collector.dossier import build_case
+"""问题案卷：单篇报告、机器状态与问题总目录出自同一份调查结果（FR-D5，CON-4）。"""
+import json
+import re
 
-def _events():
-    return [
-        {"kind": "session.start", "session_id": "s1", "dedupe_key": "session", "ts": "2026-11-28T10:00:00+00:00", "payload": {}},
-        {"kind": "user.typed", "session_id": "s1", "dedupe_key": "u1", "ts": "2026-11-28T10:01:00+00:00", "payload": {"text": "进行模块设计", "line_no": 8}},
-        {"kind": "user.correction", "session_id": "s1", "dedupe_key": "u2", "ts": "2026-11-29T09:00:00+00:00",
-         "payload": {"text": "不需要过度防御！！", "line_no": 696, "severity": "high"}},
-    ]
+from collector.discover import collect_packets
+from collector.dossier import build_case, p2_eligible_cases, write_case_index, write_severe_notices
+from collector.evidence import build_evidence_catalog, build_packet_evidence
+from collector.extract import parse_session_file
+from collector.investigate import group_same_problem, investigate_group, validate_investigation
+from collector.llm import AnalysisCache, UsageTracker
+from conftest import add_user_typed, make_session
+from test_investigate import FP_GIT, FakeInvestigator, FakeMerger, _catalog, _located
 
-def _graph():
-    return {"sessions": {
-                "s1": {"project": "proj-a", "first_ts": "2026-11-28T10:00:00+00:00", "pev_keys": []},
-                "s2": {"project": "proj-a", "first_ts": "2026-12-01T10:00:00+00:00", "pev_keys": []}},
-            "edges": [{"a": "s1", "b": "s2", "signal": 3, "keys": [".pev/r1/module"]}]}
+S, B, E = "sess-aaaa", "sess-bbbb", "sess-eeee"
+SECTIONS = ["# ", "## 问题是什么", "## 调查起因", "## 调查经过", "## 根因定位", "## 调整方向",
+            "## 证据", "## 补证清单"]          # SPEC CON-4 规定的八个章节，依次出现
+SELECTION = [{
+    "hash": "h1", "session_id": "sess-aaaa", "line_no": 60, "status": "确定性",
+    "candidates": [".pev/r1/module/output/M3/module-design.md"],
+    "selected": [".pev/r1/module/output/M3/module-design.md"], "unselected": [],
+    "select_rejected": [".pev/M9/fake.md"], "read_failed": [], "select_reason": None,
+    "quote_hits": [], "behavior_note": "第 612 行起的 3 个回合（超长，省略前 2400 字符，保留末尾）",
+}]
 
-def _proposal(quotes):
-    return {"hash": "h1", "session_id": "s1", "severity": "high",
-            "response": {"acknowledged": True, "is_defect": True, "severity": "high",
-                          "summary": "全面禁令扩写",
-                          "anchors": [{"file": ".pev/r1/module/output/M1/m.md", "line": 3, "note": "禁令"}],
-                          "verdict_quotes": quotes}}
 
-def _art(tmp_path):
-    doc = tmp_path / "art" / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+def _case_catalog():
+    """证据目录里有两个经确认并案的会话（事发会话 + 审计会话）。"""
+    return _catalog() + [
+        {"id": "E-vb", "kind": "user_verdict", "source": "归档会话", "locator": f"{B}#L8",
+         "text": "审计会话的质疑原话", "session_id": B, "line_no": 8, "ts": "2026-12-01T01:32:24Z"}]
+
+
+def _investigation(catalog, response=None):
+    resp = response or _located(timeline_evidence_ids=["E-later", "E-out", "E-act", "E-vb"])
+    result = validate_investigation(resp, catalog, FP_GIT)
+    result["severity"] = "severe"
+    result["session_ids"] = [S, B]
+    return result
+
+
+def _partial_response():
+    return _located(root_cause={"step_evidence_id": "E-ghost"})
+
+
+def _build(tmp_path, investigation=None, case_id="case-001", project="proj-a", catalog=None):
+    catalog = _case_catalog() if catalog is None else catalog
+    inv = investigation or _investigation(catalog)
+    out = build_case(case_id, project, inv, catalog, FP_GIT, SELECTION, tmp_path / "cases")
+    return out, json.loads((out / "case.json").read_text(encoding="utf-8")), \
+        (out / "report.md").read_text(encoding="utf-8")
+
+
+def _ids(text):
+    return set(re.findall(r"E-[A-Za-z0-9]+", text))
+
+
+def test_partial_case_has_two_files_lists_gaps_and_separates_requirements(tmp_path):
+    out, case, report = _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    assert sorted(p.name for p in out.iterdir()) == ["case.json", "report.md"]
+    assert case["final_verdict_evidence_ids"] == ["E-later"]
+    assert case["root_cause"]["status"] == "partial"
+    assert "## 补证清单" in report
+    assert "用户明确要求" in report and "模型推断" in report
+    assert "skill 执行步骤" in report.split("## 补证清单")[1]       # 缺哪一环写哪一环
+
+
+def test_located_report_has_no_missing_evidence_section(tmp_path):
+    out, case, report = _build(tmp_path)
+    assert case["root_cause"]["status"] == "located"
+    assert "补证清单" not in report
+    assert case["root_cause"]["missing_evidence"] == []
+
+
+def test_report_sections_in_prescribed_order(tmp_path):
+    # SPEC CON-4：标题与状态、问题是什么、调查起因、调查经过、根因定位、调整方向、证据、补证清单
+    _, _, report = _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    positions = [report.index(x) for x in SECTIONS]
+    assert positions == sorted(positions)
+    assert report.startswith("# MD5 缓存机制被硬塞给 M3")
+    assert "**部分定位**" in report and "严重（愤怒档）" in report
+    assert "tier 2" in report and "4c0b27ccfc04" in report
+
+
+def test_adjustment_direction_quotes_final_verdict_verbatim(tmp_path):
+    # 用户明确要求 = 最终有效裁决原文；被取代的早期决定标明已被取代，不当成当前要求
+    _, _, report = _build(tmp_path)
+    req = report[report.index("### 用户明确要求"):report.index("### 模型推断")]
+    assert "把最近删除内容的 md5 当键缓存 10 分钟" in req
+    assert "只报错，记入日志，但不作为新保存" not in req
+    # 被取代的早期决定留在“调查经过”里并标明已被取代
+    assert "只报错，记入日志，但不作为新保存" in report
+    assert "已被后来的裁决 `E-later` 取代" in report
+    infer = report[report.index("### 模型推断"):report.index("## 证据")]
+    assert "渲染前对照上一轮的排除声明" in infer
+
+
+def test_case_json_carries_con4_fields_and_selection_record(tmp_path):
+    _, case, _ = _build(tmp_path)
+    assert case["case_id"] == "case-001" and case["project"] == "proj-a" and case["title"]
+    assert case["skill_version"]["tier"] == 2 and case["skill_version"]["value"] == "4c0b27ccfc04"
+    assert case["skill_version"]["rule_sources"] == [
+        {"source": "会话注入", "locator": f"{S}#L3", "path": None, "historical": True}]
+    assert all({"id", "kind", "source", "locator"} <= set(e) for e in case["evidence"])
+    assert {"user_verdict", "error_output", "generation_action", "skill_step", "skill_rule"} <= {
+        e["kind"] for e in case["evidence"]}
+    rc = case["root_cause"]
+    assert {"status", "step_evidence_id", "rule_evidence_ids", "explanation", "missing_evidence",
+            "output_evidence_ids", "action_evidence_ids"} <= set(rc)
+    assert rc["step_evidence_id"] == "E-step" and rc["rule_evidence_ids"] == ["E-rule"]
+    sel, = case["selection"]
+    assert {"candidates", "selected", "unselected", "select_rejected", "read_failed"} <= set(sel)
+    assert sel["select_rejected"] == [".pev/M9/fake.md"]
+    assert "超长，省略前 2400 字符" in sel["behavior_note"]
+    assert case["severity"] == "severe" and case["cause_category"] == "not_followed"
+    assert "input" not in case["evidence"][1]            # 工具入参全文留在归档里，不重复落盘
+
+
+def test_three_files_agree_on_title_status_and_evidence_ids(tmp_path):
+    # 报告、case.json、总目录三处的标题、状态、证据编号一致
+    out, case, report = _build(tmp_path)
+    index_path = write_case_index([case], tmp_path / "cases")
+    index = index_path.read_text(encoding="utf-8")
+    assert report.splitlines()[0] == f"# {case['title']}"
+    assert case["title"] in index and "已定位" in index
+    assert _ids(index) == set(case["final_verdict_evidence_ids"])
+    assert _ids(index) <= _ids(report) == {e["id"] for e in case["evidence"]}
+    assert case["root_cause"]["status"] == "located" and "已定位" in report
+
+
+def test_index_groups_by_project_and_status_with_openable_links(tmp_path):
+    cases = []
+    for case_id, project, resp, title in (
+            ("c1", "proj-a", None, "已定位的案子"),
+            ("c2", "proj-b", _partial_response(), "部分定位的案子"),
+            ("c3", "proj-a", "unresolved", "未定位的案子"),
+            ("c0", "proj-a", _partial_response(), "另一件待补证的案子")):
+        if resp == "unresolved":
+            catalog = [x for x in _case_catalog() if x["kind"] in ("user_verdict", "error_output")]
+            inv = _investigation(catalog, _located(title=title))
+        else:
+            catalog = _case_catalog()
+            inv = _investigation(catalog, _located(title=title) if resp is None
+                                 else _located(title=title, **{"root_cause": resp["root_cause"]}))
+        inv["severity"] = "normal"
+        cases.append(_build(tmp_path, investigation=inv, case_id=case_id, project=project)[1])
+    index_path = write_case_index(cases, tmp_path / "cases")
+    text = index_path.read_text(encoding="utf-8")
+    at = 0                                   # 逐个往后找：后面的标记必须出现在前面的标记之后
+    for marker in ["## proj-a", "### 已定位", "已定位的案子", "### 部分定位", "另一件待补证的案子",
+                   "### 未定位", "未定位的案子", "## proj-b", "### 部分定位", "部分定位的案子"]:
+        at = text.index(marker, at) + len(marker)
+    assert "共 4 案：已定位 1、部分定位 2、未定位 1" in text
+    links = re.findall(r"\]\(([^)]+report\.md)\)", text)
+    assert len(links) == 4
+    assert all((index_path.parent / link).is_file() for link in links)
+
+
+def test_p2_entry_returns_only_located_with_verifiable_chain(tmp_path):
+    # P2 素材包只收 located：状态字段被手改成 located、但必需证据引用对不上的，也不放行
+    cases = []
+    for case_id, resp in (("c-located", None), ("c-partial", _partial_response())):
+        catalog = _case_catalog()
+        inv = _investigation(catalog, _located() if resp is None else resp)
+        cases.append(_build(tmp_path, investigation=inv, case_id=case_id)[1])
+    thin = [x for x in _case_catalog() if x["kind"] in ("user_verdict", "error_output")]
+    cases.append(_build(tmp_path, investigation=_investigation(thin, _located()), case_id="c-unresolved")[1])
+    root = tmp_path / "cases"
+    assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
+
+    path = root / "proj-a" / "c-located" / "case.json"
+    original = path.read_text(encoding="utf-8")
+    for field, value in (("step_evidence_id", "E-ghost"), ("rule_evidence_ids", []),
+                         ("action_evidence_ids", [])):
+        tampered = json.loads(original)
+        tampered["root_cause"][field] = value                   # 证据链被删掉一环，状态字段还写着 located
+        path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+        assert p2_eligible_cases(root) == []
+    tampered = json.loads(original)
+    del tampered["final_verdict_evidence_ids"]
+    path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    assert p2_eligible_cases(root) == []
+
+    path.write_text(original, encoding="utf-8")                 # 补齐证据并复核后才恢复
+    assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
+
+
+def test_merged_session_recorded_with_its_merge_evidence_and_unrelated_session_left_out(tmp_path):
+    # 三个会话都质疑同一份文档：审计会话凭同一处错误产出并入，无关会话不并——报告和案卷里都没有它
+    from pathlib import Path
+    wd = Path("/Users/tester/project/proj-a")
+    art = tmp_path / "art"
+    doc = art / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
     doc.parent.mkdir(parents=True)
-    doc.write_text("# M1\n| 表头 |\n| --- |\n| M1-C2 全面禁令行：不实现保存、删除、防重放 |\n", encoding="utf-8")
-    return tmp_path / "art"            # 评审 I-1/I-2：传快照总根，解析跨档、不出根
+    doc.write_text("# M1\n| 全面禁令行 |\n")
+    texts = {S: "M1 这里写错了！！", B: "M1 这一行还是不对！！", E: "M1 这个设计很蠢！！"}
+    packets, events = [], []
+    for sid, text in texts.items():
+        p = make_session(tmp_path, wd, sid)
+        add_user_typed(p, text, line_uuid=f"u-{sid}")
+        evs = parse_session_file(p)
+        events += evs
+        packets += collect_packets(evs, p, artifacts_root=art, project="proj-a")
+    evidence = {pkt["hash"]: build_packet_evidence(pkt, events, [], art) for pkt in packets}
+    by_hash = {pkt["hash"]: pkt for pkt in packets}
+    sid_of = {pkt["hash"]: pkt["session_id"] for pkt in packets}
+    verdict = {h: next(i["id"] for i in items if i["kind"] == "user_verdict") for h, items in evidence.items()}
+    (h_seed, h_audit, h_other) = (next(h for h, s in sid_of.items() if s == sid) for sid in (S, B, E))
+    shared = next(i["id"] for i in evidence[h_seed] if i["kind"] == "error_output")
+    graph = {"sessions": {}, "edges": [{"a": x, "b": y, "signal": 3, "keys": [".pev/r1/module"]}
+                                       for x, y in ((S, B), (S, E))]}
+    merger = FakeMerger({tuple(sorted((verdict[h_seed], verdict[h_audit]))):
+                         {"same_problem": True, "evidence_ids": [shared], "reason": "同一处错误产出"}})
+    cache, usage, stats = AnalysisCache(tmp_path / "c"), UsageTracker(tmp_path / "u"), {}
+    groups = group_same_problem(
+        [{"hash": h, "session_id": by_hash[h]["session_id"], "established": True,
+          "severity": "high", "line_no": by_hash[h]["line_no"]} for h in (h_seed, h_audit, h_other)],
+        packets, graph, evidence, merger, cache, usage, 5_000_000, stats)
+    assert [g["proposal_hashes"] for g in groups] == [[h_seed, h_audit], [h_other]]   # 无关会话自己一案
+    group = groups[0]
+    catalog = build_evidence_catalog(group, packets, events, [], art)
+    answer = _located(final_verdict_evidence_ids=[verdict[h_seed]],
+                      timeline_evidence_ids=[verdict[h_seed], verdict[h_audit]],
+                      root_cause={"status": "partial", "output_evidence_ids": [shared],
+                                  "action_evidence_ids": [], "step_evidence_id": None,
+                                  "rule_evidence_ids": []})
+    investigation = investigate_group(group, catalog, FP_GIT, FakeInvestigator(answer),
+                                      AnalysisCache(tmp_path / "i"), usage, 5_000_000, {})
+    out, case, report = _build(tmp_path, investigation=investigation, case_id="case-m", catalog=catalog)
 
-def test_build_case_five_files_and_quote_kept(tmp_path):
-    out = build_case(_proposal(["不需要过度防御！！"]), "case-001", "proj-a", _events(),
-                     {"sessions": ["s1", "s2"], "edges": _graph()["edges"]}, _graph(),
-                     _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"},
-                     tmp_path / "cases")
-    assert sorted(x.name for x in out.iterdir()) == [
-        "behavior.md", "discovery.md", "intent.md", "scenario.md", "verdict.md"]
-    v = (out / "verdict.md").read_text(encoding="utf-8")
-    assert "不需要过度防御！！" in v and "已丢弃 0 条" not in v
-    b = (out / "behavior.md").read_text(encoding="utf-8")
-    assert "不实现保存、删除、防重放" in b and "→" in b and "tier 3" in b
-    assert "2 天" in (out / "discovery.md").read_text(encoding="utf-8")   # 11-29 → 12-01
-
-def test_fabricated_quote_dropped(tmp_path):
-    out = build_case(_proposal(["模型编造的引文"]), "case-002", "proj-a", _events(),
-                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
-                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
-    v = (out / "verdict.md").read_text(encoding="utf-8")
-    assert "模型编造的引文" not in v and "已丢弃 1 条模型引文" in v
-
-def test_severe_notice_written_under_data(tmp_path):
-    prop = _proposal(["不需要过度防御！！"])
-    prop["severity"] = "severe"
-    prop["response"]["severity"] = "severe"
-    out_root = tmp_path / "data" / "cases"                     # 模拟 .data/cases
-    build_case(prop, "case-sev", "proj-a", _events(), {"sessions": ["s1"], "edges": []},
-               _graph(), _art(tmp_path), {"tier": 3, "value": "0" * 32, "note": "n"}, out_root)
-    notice = tmp_path / "data" / "notices" / "severe.md"       # 必须落 .data/notices
-    assert notice.is_file() and "case-sev" in notice.read_text(encoding="utf-8")
-
-def test_intent_first_typed_is_min_line_no(tmp_path):
-    # 评审 I-3：首条指令按行号取最小，不受 uuid 排序影响
-    evs = _events() + [
-        {"kind": "user.typed", "session_id": "s1", "dedupe_key": "aaa-uuid-排序靠前",
-         "ts": "2026-11-28T10:09:00+00:00", "payload": {"text": "这是后发的消息", "line_no": 900}},
-        {"kind": "user.typed", "session_id": "s1", "dedupe_key": "zzz-uuid",
-         "ts": "2026-11-28T10:00:30+00:00", "payload": {"text": "真正的首条指令", "line_no": 3}}]
-    out = build_case(_proposal(["不需要过度防御！！"]), "case-intent", "proj-a", evs,
-                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
-                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
-    i = (out / "intent.md").read_text(encoding="utf-8")
-    assert "真正的首条指令" in i and "这是后发的消息" not in i
-
-def test_lag_negative_filtered(tmp_path):
-    # 评审 M-2：早于纠偏的会话不输出"-N 天"谎报行
-    g = _graph()
-    g["sessions"]["s2"]["first_ts"] = "2026-11-28T10:00:00+00:00"   # 早于纠偏(11-29)
-    out = build_case(_proposal(["不需要过度防御！！"]), "case-lag", "proj-a", _events(),
-                     {"sessions": ["s1", "s2"], "edges": g["edges"]}, g, _art(tmp_path),
-                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
-    d = (out / "discovery.md").read_text(encoding="utf-8")
-    assert "晚于纠编" not in d and "晚于纠偏 -" not in d and "晚于纠偏" not in d
+    assert case["sessions"] == [S, B]
+    assert [(e["a"], e["b"]) for e in case["edges"]] == [(h_seed, h_audit)]   # 审计会话入案有对应的并案证据
+    assert case["merge_evidence_ids"] == [shared]
+    assert texts[B] in report and B in report                     # 经证据确认并入的审计会话在报告里
+    assert texts[E] not in report and E not in report             # 只触碰同批文档的无关会话不出现
+    assert all(not i["locator"].startswith(E) for i in case["evidence"])
+    assert [i for i in case["timeline_evidence_ids"] if i == verdict[h_other]] == []
 
 
-def test_behavior_includes_evidence_record_when_present(tmp_path):
-    # 2026-12-04 证据挑选修订：behavior.md 要能看到选材怎么选的，不新增第六个文件
-    prop = _proposal(["不需要过度防御！！"])
-    prop["evidence"] = {
-        "status": "选材",
-        "candidates": ["M1/module-design.md", "M2/module-design.md"],
-        "selected": ["M1/module-design.md"],
-        "quote_hits": [{"path": "M1/module-design.md", "line": 14, "quote": "这是用户明确接受的代价"}],
-        "direct_reason": {"M1/module-design.md": "产物编号 M1",
-                         "M2/module-design.md": "产物编号 M2"},
-        "select_reason": "候选 8 份超出名额 3，按行为记录里点到的模块挑了 M1/M3/M6",
-        "select_rejected": [],
-        "unselected": ["M2/module-design.md", "M4/module-design.md", "M5/module-design.md",
-                       "M7/module-design.md", "README.md"],
-        "read_failed": [],
-    }
-    out = build_case(prop, "case-evidence", "proj-a", _events(),
-                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
-                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
-    b = (out / "behavior.md").read_text(encoding="utf-8")
-    assert "证据来源与选取记录" in b
-    assert "选材" in b
-    assert "候选 8 份超出名额 3" in b
-    assert "候选目录：M1/module-design.md、M2/module-design.md" in b
-    assert "选中文档：M1/module-design.md" in b
-    assert "确定性命中 M2/module-design.md" in b
-    assert "确定性选中" not in b                # 未选中的直接命中不能写成已选中
-    assert "M2/module-design.md" in b          # 未选的候选可追溯
-    assert "这是用户明确接受的代价" in b         # 引文命中记录可追溯
+def test_severe_notice_uses_case_time_and_is_not_duplicated(tmp_path):
+    # 通知里写的是案卷时间，不是“现在”；重复写出整份重写，不追加重复行
+    _, severe, _ = _build(tmp_path)
+    _, calm, _ = _build(tmp_path, case_id="case-002", project="proj-b",
+                        investigation=dict(_investigation(_case_catalog()), severity="normal"))
+    path = write_severe_notices([severe, calm], tmp_path / "data")
+    first = path.read_text(encoding="utf-8")
+    assert path == tmp_path / "data" / "notices" / "severe.md"
+    again = write_severe_notices([severe, calm], tmp_path / "data").read_text(encoding="utf-8")
+    assert again == first and first.count("case-001") == 1
+    assert "2026-11-29T09:50:00Z" in first and "case-002" not in first
+    # 案卷不再严重时，旧通知不能留着
+    calm_too = dict(severe, severity="normal")
+    assert "case-001" not in write_severe_notices([calm_too, calm], tmp_path / "data").read_text(encoding="utf-8")
 
 
-def test_behavior_without_evidence_notes_missing_record(tmp_path):
-    # 没有 evidence 字段（旧调用方式）时不报错，章节仍出现但标注"无选材记录"
-    out = build_case(_proposal(["不需要过度防御！！"]), "case-no-evidence", "proj-a", _events(),
-                     {"sessions": ["s1"], "edges": []}, _graph(), _art(tmp_path),
-                     {"tier": 3, "value": "0" * 32, "note": "n"}, tmp_path / "cases")
-    b = (out / "behavior.md").read_text(encoding="utf-8")
-    assert "## 证据来源与选取记录" in b
-    assert "无选材记录" in b
+def test_rebuild_is_byte_identical_and_changed_material_rewrites(tmp_path):
+    # 材料不变重跑：两个文件字节不变；调查结果变了（补上了证据）：目录已存在也要重写
+    out, _, partial = _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+    out2, _, _ = _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    assert {p.name: p.read_bytes() for p in out2.iterdir()} == before
+    assert "补证清单" in partial
+    out3, case, report = _build(tmp_path)
+    assert out3 == out and "补证清单" not in report and case["root_cause"]["status"] == "located"
+
+
+def test_root_cause_section_lists_each_link_with_its_evidence(tmp_path):
+    # 根因定位要逐环给出证据编号：裁决、错误产出、生成动作、执行步骤、规则，一环都不能显示成“缺”
+    _, _, report = _build(tmp_path)
+    rc = report[report.index("## 根因定位"):report.index("## 调整方向")]
+    assert "最终有效用户裁决：`E-later`" in rc
+    assert "错误产出或行为：`E-out`" in rc and "生成动作：`E-act`" in rc
+    assert "skill 执行步骤：`E-step`" in rc and "当时版本的规则（或缺失约束的检查范围）：`E-rule`" in rc
+    assert "（缺）" not in rc
+    # 调查起因里被取代的早期决定要标明，不能读起来像仍然有效的要求
+    origin = report[report.index("## 调查起因"):report.index("## 调查经过")]
+    assert "已被后来的裁决取代" in origin

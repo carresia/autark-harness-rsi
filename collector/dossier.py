@@ -1,235 +1,350 @@
-"""五件套案卷组装：proposal + 归档证据 → intent/behavior/discovery/verdict/scenario（FR-D5，CON-4）。"""
-from datetime import datetime
+"""问题案卷：单篇报告、机器状态与问题总目录出自同一份调查结果（FR-D5，CON-4）。
+
+- report.md 供人阅读与复核，case.json 供程序路由与 P2 读取；二者由同一份数据生成。
+- 报告里的“用户明确要求”直接渲染最终有效裁决的证据原文；模型只负责“模型推断”一段。
+- 所有输出按稳定顺序写出，不含生成时刻：材料不变时重跑，文件字节不变。
+- P2 入口只认 root_cause.status 和必需证据引用，不认额外的布尔字段。
+"""
+import json
+import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
-from collector.evidence import resolve_snapshot_anchor as _resolve_anchor
-
-_SEV_ORDER = {"severe": 0, "high": 1, "normal": 2}
-
-
-def _parse_ts(ts):
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-
-
-def _seed_events(events: List[dict], seed: str) -> List[dict]:
-    """裁决/意图取种子（事发）会话的用户信号——纠偏与拍板发生在那里。"""
-    return [e for e in events if e.get("session_id") == seed]
-
-
-def _project_decisions(events: List[dict], project: str) -> List[dict]:
-    return [e for e in events if e["kind"] == "decision.recorded"
-            and e.get("session_id") == project]
+_SID_LINE_RE = re.compile(r"^(?P<sid>[^#]+)#L(?P<line>\d+)$")
+_STATUS_LABEL = {"located": "已定位", "partial": "部分定位", "unresolved": "未定位"}
+_STATUS_ORDER = ("located", "partial", "unresolved")
+_STATUS_HINT = {"located": "允许进入 P2", "partial": "留在 P1 补证", "unresolved": "留在 P1 补证"}
+_KIND_LABEL = {"user_verdict": "用户裁决", "error_output": "错误产出或行为",
+               "generation_action": "生成动作", "skill_step": "skill 步骤", "skill_rule": "skill 规则",
+               "acceptance": "验收通过", "positive_feedback": "明确夸赞"}
+_SOURCE_LABEL = {"归档会话": "归档会话", "产物快照": "产物快照"}
+_CAUSE_LABEL = {"wrong_rule": "规则本身错误", "conflicting_or_ambiguous_rule": "规则冲突或歧义",
+                "missing_constraint": "缺少必要约束", "not_followed": "规则正确但没有执行"}
+_SEVERITY_LABEL = {"severe": "严重（愤怒档）", "high": "高", "normal": "一般"}
+_CHAIN_LABEL = (("final_verdict_evidence_ids", "最终有效用户裁决"),
+                ("output_evidence_ids", "错误产出或行为"),
+                ("action_evidence_ids", "生成动作"),
+                ("step_evidence_id", "skill 执行步骤"),
+                ("rule_evidence_ids", "当时版本的规则（或缺失约束的检查范围）"))
+_TIMELINE_EXCERPT = 400                 # 时间线里每条证据的正文节选上限
+_EVIDENCE_EXCERPT = 12_000              # 证据段里每条证据的正文上限，超出部分见 case.json
 
 
-def _validated_quotes(proposal: dict, seed_events: List[dict]) -> tuple:
-    """引文防幻觉：必须逐字出现在种子会话 user 信号原文中。返回 (保留, 丢弃数)。"""
-    corpus = []
-    for e in seed_events:
-        if e["kind"] in ("user.typed", "user.correction", "user.acceptance"):
-            corpus.append(e["payload"].get("text", ""))
-        elif e["kind"] == "user.ask_answer":
-            corpus.extend(str(v) for v in e["payload"].get("answers", {}).values())
-    quotes = (proposal.get("response") or {}).get("verdict_quotes") or []
-    kept = [q for q in quotes if any(q in c for c in corpus if c)]
-    return kept, len(quotes) - len(kept)
+def _clip(text, limit: int) -> str:
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"…（节选，全文 {len(text)} 字符，见 case.json）"
 
 
-def build_case(proposal: dict, case_id: str, project: str, events: List[dict],
-               cluster: dict, graph: dict, artifacts_project_root: Path,
-               fingerprint: dict, out_root: Path) -> Path:
-    case_dir = out_root / project / case_id
-    case_dir.mkdir(parents=True, exist_ok=True)
-    seed = proposal["session_id"]
-    sev = _seed_events(events, seed)
-    quotes, dropped = _validated_quotes(proposal, sev)
-
-    _write_intent(case_dir, sev, seed)
-    _write_behavior(case_dir, proposal, _project_decisions(events, project),
-                    quotes, fingerprint, artifacts_project_root)
-    _write_discovery(case_dir, proposal, sev, cluster, graph, seed)
-    _write_verdict(case_dir, sev, quotes, dropped)
-    _write_scenario(case_dir, quotes)
-    _maybe_notify_severe(proposal, case_id, out_root)
-    return case_dir
+def _quote(text: str, indent: str = "") -> List[str]:
+    return [f"{indent}> {row}" if row else f"{indent}>" for row in str(text or "").splitlines()] or [f"{indent}>"]
 
 
-def _sorted_sessions(cluster: dict, graph: dict):
-    sids = cluster.get("sessions", [])
-    def key(sid):
-        meta = graph["sessions"].get(sid, {})
-        return (meta.get("first_ts") or "9999", sid)
-    return sorted(sids, key=key)
+def _where(locator) -> str:
+    """定位的人读形式：会话短号 + 行号；快照路径与规则定位原样给出。"""
+    m = _SID_LINE_RE.match(str(locator or ""))
+    if m:
+        return f"会话 {m.group('sid')[:8]} 第 {m.group('line')} 行"
+    return f"`{locator}`" if locator else "（无定位）"
 
 
-def _write_intent(case_dir, cev, seed) -> None:
-    lines = ["# 意图（用户当时想干什么）", ""]
-    typed = [e for e in cev if e["kind"] == "user.typed" and e["session_id"] == seed and e.get("ts")]
-    first = min(typed, key=lambda e: e["payload"].get("line_no", 0), default=None)  # 评审 I-3：按行号
-    if first:
-        lines += [f"种子会话首条指令（{first.get('ts')}，{first['payload'].get('line_no')} 行）：",
-                  "", "> " + first["payload"]["text"].replace("\n", "\n> "), ""]
-    asks = sorted((e for e in cev if e["kind"] == "user.ask_answer"),
-                  key=lambda e: e["payload"].get("line_no", 0))
-    lines.append(f"## 选项问答（{len(asks)} 组）")
-    for e in asks:
-        p = e["payload"]
-        lines.append(f"- 会话 {e['session_id']} {e.get('ts')}：")
-        for q in p.get("questions", []):
-            ans = p.get("answers", {}).get(q["question"], "（未答）")
-            free = "【自由输入，拒绝全部选项】" if p.get("free_input", {}).get(q["question"]) else ""
-            lines.append(f"  - 问：{q['question']}")
-            lines.append(f"    选项：{' / '.join(q.get('options', []))}")
-            lines.append(f"    答：{ans} {free}")
-    acc = [e for e in cev if e["kind"] == "user.acceptance"]
-    lines += ["", f"## 正向反馈（{len(acc)} 条，P2 黄金基线题原料）"]
-    for e in acc:
-        lines.append(f"- {e.get('ts')}：{e['payload'].get('text')}")
-    (case_dir / "intent.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _by_id(catalog: List[dict]) -> Dict[str, dict]:
+    return {item.get("id"): item for item in catalog or []}
 
 
-def _write_behavior(case_dir, proposal, decisions, quotes, fingerprint, artifacts_root) -> None:
-    lines = ["# 行为（skill 交出了什么）", "",
-             f"## 版本指纹", f"- tier {fingerprint['tier']}：`{fingerprint['value']}`（{fingerprint['note']}）", ""]
-    anchors = (proposal.get("response") or {}).get("anchors") or []
-    lines.append(f"## 错误产出锚点（{len(anchors)} 个）")
-    for a in anchors:
-        rel, ln = a.get("file", ""), a.get("line", 0)
-        f = _resolve_anchor(artifacts_root, rel)
-        shown = rel
-        if f is not None:                       # 解析成功 → 标题显示快照相对路径
-            try:
-                shown = str(f.relative_to(artifacts_root))
-            except ValueError:
-                shown = str(f)
-        lines += ["", f"### {shown}:{ln} —— {a.get('note', '')}"]
-        if f is None or not f.is_file():
-            lines.append("> 文件缺失（快照中无此文件）")
+def _chain_lines(case: dict, by_id: Dict[str, dict]) -> List[str]:
+    root = case["root_cause"]
+    lines = []
+    for field, label in _CHAIN_LABEL:
+        raw = case.get(field) if field == "final_verdict_evidence_ids" else root.get(field)
+        ids = [raw] if isinstance(raw, str) else list(raw or [])
+        if not ids:
+            lines.append(f"  - {label}：（缺）")
             continue
-        rows = f.read_text(encoding="utf-8", errors="replace").splitlines()
-        if not (1 <= ln <= len(rows)):
-            lines.append(f"> 锚点越界（文件共 {len(rows)} 行）")
-            continue
-        lo, hi = max(1, ln - 2), min(len(rows), ln + 2)
-        for i in range(lo, hi + 1):
-            mark = "→ " if i == ln else "  "
-            lines.append(f"{mark}{i:>4}| {rows[i - 1]}")
-    lines += ["", "## skill 落档的 decision（与裁决对照）"]
-    matched = 0
-    for e in decisions:
-        p = e["payload"]
-        if any(q in p.get("decision", "") or q in p.get("context", "") for q in quotes):
-            matched += 1
-            lines += ["", f"- **{p['id']}**（{p['source_file']}）",
-                      f"  decision：{p['decision']}", f"  context：{p['context']}"]
-    if not matched:
-        lines.append("（案内无引文命中的 decision）")
-    lines += _evidence_section(proposal.get("evidence"))
-    (case_dir / "behavior.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def _evidence_section(evidence: Optional[dict]) -> List[str]:
-    """证据来源与选取记录（2026-12-04 证据挑选修订）：
-    这条纠偏的产出证据是怎么选出来的——确定性命中/选材调用挑的/关联不确定，
-    选中了什么、没选什么、读取失败了什么，供人工核对取舍是否合理。"""
-    lines = ["", "## 证据来源与选取记录"]
-    if not evidence:
-        lines.append("（无选材记录——未声明产物快照根目录）")
-        return lines
-    status = evidence.get("status", "未知")
-    lines.append(f"- 定位结果：{status}")
-    lines.append(f"- 候选目录：{'、'.join(evidence.get('candidates') or []) or '无'}")
-    lines.append(f"- 选中文档：{'、'.join(evidence.get('selected') or []) or '无'}")
-    for h in evidence.get("quote_hits") or []:
-        lines.append(f"  - 引文命中 {h['path']}:{h['line']}：「{h['quote']}」")
-    for path, reason in (evidence.get("direct_reason") or {}).items():
-        lines.append(f"  - 确定性命中 {path}：{reason}")
-    if evidence.get("select_reason"):
-        lines.append(f"- 选材调用理由：{evidence['select_reason']}")
-    if evidence.get("select_rejected"):
-        lines.append(f"- 选材返回但候选目录里没有的路径（已丢弃）：{', '.join(evidence['select_rejected'])}")
-    if evidence.get("unselected"):
-        lines.append(f"- 候选但未选中：{', '.join(evidence['unselected'])}")
-    if evidence.get("read_failed"):
-        lines.append(f"- 读取失败：{', '.join(evidence['read_failed'])}")
-    if status == "关联不确定":
-        lines.append("- 本条纠偏的产出关联未能确定，上方若存在 anchors 需额外人工核对")
+        shown = [f"`{i}`（{_where(by_id.get(i, {}).get('locator'))}）" for i in ids]
+        lines.append(f"  - {label}：" + "、".join(shown))
     return lines
 
 
-def _write_discovery(case_dir, proposal, cev, cluster, graph, seed) -> None:
-    resp = proposal.get("response") or {}
-    lines = ["# 发现过程", "", f"**问题摘要（LLM）**：{resp.get('summary', '（无）')}", "",
-             "## 会话时间线", "", "| 会话 | 项目 | 首行时间 | 入案信号 |", "|---|---|---|---|"]
-    for sid in _sorted_sessions(cluster, graph):
-        meta = graph["sessions"].get(sid, {})
-        sigs = []
-        for e in cluster.get("edges", []):
-            if sid in (e["a"], e["b"]):
-                other = e["b"] if e["a"] == sid else e["a"]
-                keys = f"（{'、'.join(e.get('keys', []))}）" if e.get("keys") else ""
-                sigs.append(f"{'①' if e['signal'] == 1 else '③'}↔{other[:8]}{keys}")
-        role = "种子" if sid == seed else ""
-        lines.append(f"| {sid[:8]}{role} | {meta.get('project', '?')} | "
-                     f"{meta.get('first_ts') or '?'} | {'；'.join(sigs) or '—'} |")
-    corr_ts = [ _parse_ts(e.get("ts")) for e in cev
-                if e["kind"] == "user.correction" and e["session_id"] == seed ]
-    last_corr = max([t for t in corr_ts if t], default=None)
-    if last_corr:
-        lines += ["", "## 滞后"]
-        for sid in _sorted_sessions(cluster, graph):
-            if sid == seed:
-                continue
-            ft = _parse_ts(graph["sessions"].get(sid, {}).get("first_ts"))
-            if ft and ft > last_corr:            # 评审 M-2：早于纠偏的会话不输出谎报行
-                lines.append(f"- {sid[:8]} 首行时间晚于纠偏 {(ft - last_corr).days} 天")
-    (case_dir / "discovery.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _selection_lines(record: dict) -> List[str]:
+    """一条纠偏的选材记录：候选、选中、未选、候选外路径、读取失败、理由、行为记录截断说明。"""
+    def join(key):
+        return "、".join(str(x) for x in (record.get(key) or [])) or "无"
+
+    where = _where(f"{record.get('session_id') or ''}#L{record.get('line_no') or 0}")
+    lines = [f"纠偏 {where}：",
+             f"- 定位结果：{record.get('status') or '未知'}",
+             f"- 候选目录：{join('candidates')}",
+             f"- 选中文档：{join('selected')}"]
+    for path, reason in (record.get("direct_reason") or {}).items():
+        lines.append(f"  - 确定性命中 {path}：{reason}")
+    for hit in record.get("quote_hits") or []:
+        lines.append(f"  - 引文命中 {hit.get('path')}:{hit.get('line')}：「{hit.get('quote')}」")
+    if record.get("select_reason"):
+        lines.append(f"- 选材理由：{record['select_reason']}")
+    if record.get("select_rejected"):
+        lines.append(f"- 候选外路径（选材模型给出、已丢弃）：{join('select_rejected')}")
+    if record.get("unselected"):
+        lines.append(f"- 候选但未选中：{join('unselected')}")
+    if record.get("read_failed"):
+        lines.append(f"- 读取失败：{join('read_failed')}")
+    if record.get("behavior_note"):
+        lines.append(f"- 质疑之前的行为记录：{record['behavior_note']}")
+    return lines
 
 
-def _write_verdict(case_dir, cev, quotes, dropped) -> None:
-    lines = ["# 裁决（用户拍板原话 = 考题标准答案）", ""]
-    corrs = sorted((e for e in cev if e["kind"] == "user.correction"),
-                   key=lambda e: (_SEV_ORDER.get(e["payload"].get("severity"), 9),
-                                  e["payload"].get("line_no", 0)))
-    lines.append(f"## 纠偏（{len(corrs)} 条，severe→high→normal）")
-    for e in corrs:
-        p = e["payload"]
-        lines += ["", f"- **[{p['severity']}]** {e.get('ts')}，{e['session_id'][:8]} 第 {p['line_no']} 行：",
-                  "", "  > " + p["text"].replace("\n", "\n  > ")]
-    asks = [e for e in cev if e["kind"] == "user.ask_answer"]
-    free_asks = [e for e in asks if any(e["payload"].get("free_input", {}).values())]
-    if free_asks:
-        lines += ["", f"## 自由输入裁决（拒绝全部选项，{len(free_asks)} 组）"]
-        for e in free_asks:
-            p = e["payload"]
-            for q, ans in p.get("answers", {}).items():
-                lines += ["", f"- 问：{q}", "  答：", "  > " + str(ans).replace("\n", "\n  > ")]
-    if quotes:
-        lines += ["", "## 裁决核心句（经防幻觉校验，逐字来自归档）"]
-        lines += [f"{i+1}. 「{q}」" for i, q in enumerate(quotes)]
-    if dropped:
-        lines += ["", f"（已丢弃 {dropped} 条模型引文——不在归档原文中）"]
-    (case_dir / "verdict.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def _render_report(case: dict, catalog: List[dict]) -> str:
+    by_id = _by_id(catalog)
+    root = case["root_cause"]
+    status = root.get("status")
+    version = case["skill_version"]
+    lines = [f"# {case['title'] or '（无标题）'}", "",
+             f"- 案卷：`{case['case_id']}`　项目：`{case['project']}`",
+             f"- 根因状态：**{_STATUS_LABEL.get(status, status)}**（`{status}`，{_STATUS_HINT.get(status, '')}）",
+             f"- 严重度：{_SEVERITY_LABEL.get(case['severity'], case['severity'])}",
+             f"- 根因类别：{_CAUSE_LABEL.get(case['cause_category'], '（未判定）')}",
+             f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）",
+             ""]
+
+    lines += ["## 问题是什么", ""]
+    lines += _quote(case["problem"]) if case["problem"] else ["（模型没有给出问题描述）"]
+    lines.append("")
+
+    lines += ["## 调查起因", ""]
+    corrections = [item for item in catalog or [] if item.get("kind") == "user_verdict"
+                   and item.get("signal") != "ask_answer"]      # 选项问答的回答不算“质疑”
+    replaced = {pair.get("evidence_id") for pair in case.get("superseded_verdicts") or []}
+    for n, item in enumerate(corrections):
+        role = "启动调查的质疑" if n == 0 else "并入本问题的质疑（经证据确认）"
+        note = "　已被后来的裁决取代" if item.get("id") in replaced else ""
+        lines.append(f"- {role}：{item.get('ts') or '（无时间）'}　{_where(item.get('locator'))}　"
+                     f"`{item.get('id')}`{note}")
+        lines += _quote(item.get("text"), "  ")
+    for edge in case.get("edges") or []:
+        ids = "、".join(f"`{i}`" for i in edge.get("evidence_ids") or [])
+        lines.append(f"- 并案依据：{edge.get('reason') or '（模型没有给出理由）'}（证据 {ids}）")
+    lines.append("")
+
+    lines += ["## 调查经过", ""]
+    timeline = [by_id[i] for i in case["timeline_evidence_ids"] if i in by_id]
+    if not timeline:
+        lines.append("（没有可列出的事件）")
+    replaced = {pair.get("evidence_id"): pair.get("superseded_by") for pair in case.get("superseded_verdicts") or []}
+    for n, item in enumerate(timeline, 1):
+        kind = _KIND_LABEL.get(item.get("kind"), item.get("kind"))
+        note = f"　已被后来的裁决 `{replaced[item['id']]}` 取代" if item.get("id") in replaced else ""
+        lines.append(f"{n}. {item.get('ts') or '（无时间戳）'}　{_where(item.get('locator'))}　"
+                     f"{kind}　`{item.get('id')}`{note}")
+        lines += _quote(_clip(item.get("text"), _TIMELINE_EXCERPT), "   ")
+    lines.append("")
+
+    lines += ["## 根因定位", "",
+              f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）"]
+    for src in version.get("rule_sources") or []:
+        lines.append(f"- 当时规则内容来源：{src.get('source')}　`{src.get('locator')}`"
+                     + ("" if src.get("historical") else "（不是事发版本的内容）"))
+    lines.append(f"- 根因类别：{_CAUSE_LABEL.get(case['cause_category'], '（未判定）')}")
+    lines.append("- 证据链（逐环）：")
+    lines += _chain_lines(case, by_id)
+    lines += ["- 因果说明："] + (_quote(root.get("explanation"), "  ") if root.get("explanation")
+                              else ["  （模型没有给出因果说明）"])
+    lines.append("")
+
+    lines += ["## 调整方向", "", "### 用户明确要求", "",
+              "以下是最终仍然有效的用户裁决原文，逐字取自归档；调整方向以它为准。", ""]
+    for i in case["final_verdict_evidence_ids"]:
+        item = by_id.get(i)
+        if item is not None:
+            lines.append(f"{_where(item.get('locator'))}　`{i}`")
+            lines += _quote(item.get("text"), "  ")
+            lines.append("")
+    superseded = case.get("superseded_verdicts") or []
+    if superseded:
+        lines.append(f"（另有 {len(superseded)} 条早期决定已被后来的裁决取代，见“调查经过”，不作为当前要求）")
+        lines.append("")
+    lines += ["### 模型推断", ""]
+    adjustments = case.get("inferred_adjustments") or []
+    lines += [f"- {text}" for text in adjustments] or ["（无）"]
+    lines.append("")
+
+    lines += ["## 证据", ""]
+    for item in catalog or []:
+        kind = _KIND_LABEL.get(item.get("kind"), item.get("kind"))
+        basis = f"　依据：{item.get('basis')}" if item.get("basis") else ""
+        lines.append(f"- **{item.get('id')}**　{kind}　来源：{item.get('source')}　"
+                     f"定位：`{item.get('locator')}`{basis}")
+        lines += _quote(_clip(item.get("text"), _EVIDENCE_EXCERPT), "  ")
+    if case.get("selection"):
+        lines += ["", "### 选材记录", ""]
+        for record in case["selection"]:
+            lines += _selection_lines(record)
+            lines.append("")
+
+    if status != "located":
+        lines += ["## 补证清单", "", "根因证据链还缺下面这些证据。补齐并复核之后，根因状态才能变成已定位。", ""]
+        missing = root.get("missing_evidence") or []
+        lines += [f"{n}. {text}" for n, text in enumerate(missing, 1)] or ["（模型和代码都没有列出缺项）"]
+        lines.append("")
+    return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def _write_scenario(case_dir, quotes) -> None:
-    lines = ["# 考题（P1 存根）", "",
-             "可执行考题与判分标准由 P2 固化；标准答案即 verdict 中的裁决原话。"]
-    for q in quotes:
-        lines.append(f"- 断言素材：「{q}」")
-    (case_dir / "scenario.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+def build_case(case_id: str, project: str, investigation: dict, catalog: List[dict], fingerprint: dict,
+               selection_records: List[dict], out_root: Path) -> Path:
+    """由同一份调查结果写出 <out_root>/<project>/<case_id>/{report.md, case.json}，返回案卷目录。
+
+    investigation 是 investigate_group 的结果；catalog 是 build_evidence_catalog 的结果；
+    selection_records 是组内每条纠偏的选材记录（含行为记录截断说明）。
+    证据里的工具入参全文（input）不重复落盘，需要时按定位回归档取。
+    """
+    catalog = catalog or []
+    by_id = _by_id(catalog)
+    root = dict(investigation.get("root_cause") or {})
+    verdicts = [item for item in catalog if item.get("kind") == "user_verdict"]
+    sessions = investigation.get("session_ids") or sorted(
+        {item.get("session_id") for item in verdicts if item.get("session_id")})
+    rules = [item for item in catalog if item.get("kind") == "skill_rule"]
+    fp = fingerprint or {}
+    case = {
+        "case_id": case_id,
+        "project": project,
+        "title": investigation.get("title") or "",
+        "problem": investigation.get("problem") or "",
+        "severity": investigation.get("severity") or "normal",
+        "cause_category": investigation.get("cause_category"),
+        "skill_version": {
+            "tier": fp.get("tier"), "value": fp.get("value"), "note": fp.get("note"),
+            "rule_sources": [{"source": r.get("source"), "locator": r.get("locator"),
+                              "path": r.get("path"), "historical": r.get("historical")} for r in rules],
+        },
+        "sessions": list(sessions),
+        "proposal_hashes": list(investigation.get("proposal_hashes") or []),
+        "edges": list(investigation.get("edges") or []),
+        "merge_evidence_ids": list(investigation.get("merge_evidence_ids") or []),
+        "final_verdict_evidence_ids": list(investigation.get("final_verdict_evidence_ids") or []),
+        "superseded_verdicts": list(investigation.get("superseded_verdicts") or []),
+        "timeline_evidence_ids": list(investigation.get("timeline_evidence_ids") or []),
+        "evidence": [{k: v for k, v in item.items() if k != "input"} for item in catalog],
+        "root_cause": {
+            "status": root.get("status"),
+            "step_evidence_id": root.get("step_evidence_id"),
+            "rule_evidence_ids": list(root.get("rule_evidence_ids") or []),
+            "output_evidence_ids": list(root.get("output_evidence_ids") or []),
+            "action_evidence_ids": list(root.get("action_evidence_ids") or []),
+            "explanation": root.get("explanation") or "",
+            "missing_evidence": list(root.get("missing_evidence") or []),
+        },
+        "inferred_adjustments": list(investigation.get("inferred_adjustments") or []),
+        "selection": sorted(selection_records or [],
+                            key=lambda r: (str(r.get("session_id")), r.get("line_no") or 0,
+                                           str(r.get("hash")))),
+    }
+    case_dir = Path(out_root) / project / case_id
+    case_dir.mkdir(parents=True, exist_ok=True)
+    (case_dir / "report.md").write_text(_render_report(case, catalog), encoding="utf-8")
+    (case_dir / "case.json").write_text(
+        json.dumps(case, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return case_dir
 
 
-def _maybe_notify_severe(proposal, case_id, out_root) -> None:
-    resp = proposal.get("response") or {}
-    if resp.get("severity") == "severe" or proposal.get("severity") == "severe":
-        notices = out_root.parent / "notices"     # out_root=<data>/cases → <data>/notices
-        notices.mkdir(parents=True, exist_ok=True)
-        with (notices / "severe.md").open("a") as f:
-            f.write(f"- {datetime.now().isoformat(timespec='seconds')} {case_id} "
-                    f"{resp.get('summary', proposal.get('hash', ''))}\n")
+def _case_key(case: dict):
+    return (str(case.get("project")), str(case.get("case_id")))
+
+
+def write_case_index(cases: List[dict], out_root: Path) -> Path:
+    """问题总目录 index.md：按项目、再按三档根因状态分组，每条链到对应 report.md。"""
+    out_root = Path(out_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+    cases = sorted(cases or [], key=_case_key)
+    counts = {status: 0 for status in _STATUS_ORDER}
+    for case in cases:
+        status = (case.get("root_cause") or {}).get("status")
+        if status in counts:
+            counts[status] += 1
+    lines = ["# 问题总目录", "",
+             f"共 {len(cases)} 案：已定位 {counts['located']}、部分定位 {counts['partial']}、"
+             f"未定位 {counts['unresolved']}。只有已定位的案卷允许进入 P2。"]
+    for project in sorted({str(case.get("project")) for case in cases}):
+        lines += ["", f"## {project}"]
+        for status in _STATUS_ORDER:
+            lines += ["", f"### {_STATUS_LABEL[status]}（{_STATUS_HINT[status]}）", ""]
+            group = [case for case in cases
+                     if str(case.get("project")) == project
+                     and (case.get("root_cause") or {}).get("status") == status]
+            if not group:
+                lines.append("（暂无）")
+            for case in group:
+                verdicts = "、".join(f"`{i}`" for i in case.get("final_verdict_evidence_ids") or [])
+                lines.append(
+                    f"- [{case.get('title') or '（无标题）'}]({project}/{case.get('case_id')}/report.md)"
+                    f"　`{case.get('case_id')}`　{_SEVERITY_LABEL.get(case.get('severity'), case.get('severity'))}"
+                    f"　{_CAUSE_LABEL.get(case.get('cause_category'), '（未判定）')}"
+                    + (f"　最终裁决：{verdicts}" if verdicts else ""))
+    path = out_root / "index.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _chain_intact(case: dict) -> bool:
+    """located 之外，还要求每一环的引用都在本案证据里、种类相符，规则是事发版本的，且没有待补项。"""
+    by_id = {item.get("id"): item for item in case.get("evidence") or [] if isinstance(item, dict)}
+
+    def refs(raw, kind):
+        ids = raw if isinstance(raw, list) else ([] if raw is None else [raw])
+        return bool(ids) and all(i in by_id and by_id[i].get("kind") == kind for i in ids)
+
+    root = case.get("root_cause") or {}
+    if root.get("status") != "located" or root.get("missing_evidence"):
+        return False
+    if not refs(case.get("final_verdict_evidence_ids"), "user_verdict"):
+        return False
+    if not refs(root.get("output_evidence_ids"), "error_output"):
+        return False
+    if not refs(root.get("action_evidence_ids"), "generation_action"):
+        return False
+    if not refs(root.get("step_evidence_id"), "skill_step"):
+        return False
+    rules = root.get("rule_evidence_ids")
+    if not refs(rules, "skill_rule"):
+        return False
+    return any(by_id[i].get("historical") is True for i in rules)
+
+
+def p2_eligible_cases(cases_root: Path) -> List[dict]:
+    """P2 素材包的唯一案卷入口：只返回根因已定位、且证据链每一环都能在本案证据里核对到的案卷。"""
+    out = []
+    for path in sorted(Path(cases_root).glob("*/*/case.json")):
+        try:
+            case = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(case, dict) and _chain_intact(case):
+            out.append(case)
+    return sorted(out, key=_case_key)
+
+
+def _case_time(case: dict) -> str:
+    times = [item.get("ts") for item in case.get("evidence") or []
+             if isinstance(item, dict) and item.get("kind") == "user_verdict" and item.get("ts")]
+    return min(times) if times else ""
+
+
+def write_severe_notices(cases: List[dict], data_dir: Path) -> Path:
+    """严重（愤怒档）问题通知落 <data_dir>/notices/severe.md。
+
+    每行写案卷时间（最早的入案裁决时间），不写生成时刻；每次整份重写，重复执行不追加重复行。
+    已经没有严重案卷时，把已有的通知文件改写成“没有”，避免旧通知留着。
+    """
+    path = Path(data_dir) / "notices" / "severe.md"
+    severe = sorted((case for case in cases or [] if case.get("severity") == "severe"), key=_case_key)
+    if not severe and not path.exists():
+        return path
+    lines = ["# 严重问题通知（愤怒档）", ""]
+    if severe:
+        lines += [f"- {_case_time(case) or '（无时间）'}　`{case.get('case_id')}`　"
+                  f"{case.get('project')}　{case.get('title') or ''}" for case in severe]
+    else:
+        lines.append("（当前没有严重问题的案卷）")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path

@@ -425,6 +425,8 @@ def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, clien
     known = [s for s in (group.get("severities") if isinstance(group, dict) else None) or []
              if s in _SEVERITY_ORDER]
     result["severity"] = min(known, key=_SEVERITY_ORDER.get, default="normal")
+    for key in ("session_ids", "proposal_hashes", "edges", "merge_evidence_ids"):
+        result[key] = list((group.get(key) if isinstance(group, dict) else None) or [])
     if resp is None:
         result["root_cause"]["missing_evidence"].insert(
             0, "根因调查没有执行（当日限额已满，或模型调用失败、回答不是 JSON）")

@@ -248,8 +248,8 @@ def test_non_string_selection_degrades_without_crashing_evidence_report(tmp_path
     evidence = pkts[0]["evidence"]
     assert evidence["status"] == "关联不确定"
     assert evidence["select_rejected"] == []
-    from collector.dossier import _evidence_section
-    assert "选材调用失败" in "\n".join(_evidence_section(evidence))
+    from collector.dossier import _selection_lines
+    assert "选材调用失败" in "\n".join(_selection_lines(evidence))
 
 def test_collect_packets_no_candidate_marks_uncertain(tmp_path):
     # 用户原话无字面线索，会话也没提过任何 .pev 阶段 → 关联不确定，不调模型

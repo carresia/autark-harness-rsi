@@ -38,8 +38,8 @@ class FakeMerger:
 
     def chat(self, messages):
         prompt = messages[-1]["content"]
-        a = re.search(r"【甲方证据目录】.*?\[(V-[^\]]+)\]", prompt, re.S).group(1)
-        b = re.search(r"【乙方证据目录】.*?\[(V-[^\]]+)\]", prompt, re.S).group(1)
+        first = lambda mark: re.search(mark + r".*?\[((?:V|E)-[^\]]+)\]", prompt, re.S).group(1)
+        a, b = first("【甲方证据目录】"), first("【乙方证据目录】")
         self.calls.append(tuple(sorted((a, b))))
         answer = self.answers.get(tuple(sorted((a, b))),
                                    {"same_problem": False, "evidence_ids": [], "reason": "不同的错"})
