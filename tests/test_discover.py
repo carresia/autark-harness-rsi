@@ -444,3 +444,20 @@ def test_long_behavior_keeps_only_the_tail_as_evidence(tmp_path):
     assert len(pkt["behavior_text"]) <= 12_000
     items = build_packet_evidence(pkt, events, [], None)
     assert len([i for i in items if i["kind"] == "generation_action"]) == len(uses)
+
+
+def test_earlier_ask_answers_are_kept_apart_from_the_analysis_prompt(tmp_path):
+    # 纠偏之前的选项问答存进 earlier_asks：缺陷分析的材料不变（缓存不失效），证据目录能用上它
+    from conftest import add_user_tool_result
+    from collector.discover import render_prompt
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "进行设计", line_uuid="u1")
+    add_assistant(p, [{"type": "tool_use", "id": "q0", "name": "AskUserQuestion", "input": {"questions": [
+        {"question": "设计深度？", "header": "h", "options": [{"label": "详细"}, {"label": "概要"}]}]}}])
+    add_user_tool_result(p, "q0", 'The user answered: "设计深度？"="概要"')
+    add_assistant(p, [{"type": "text", "text": "已按概要完成设计"}])
+    add_user_typed(p, "为什么写成了详细设计？？", line_uuid="u2")
+    (pkt,) = collect_packets(parse_session_file(p), p)
+    assert [a["payload"]["answers"] for a in pkt["earlier_asks"]] == [{"设计深度？": "概要"}]
+    without = {k: v for k, v in pkt.items() if k != "earlier_asks"}
+    assert pkt["asks"] == [] and render_prompt(pkt) == render_prompt(without)     # 分析提示词一字不差

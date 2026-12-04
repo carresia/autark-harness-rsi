@@ -22,7 +22,7 @@ _PATH_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-])(?:/|\.{1,2}/)?(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_\-]+(?:\.[A-Za-z0-9_\-]+)*"
     r"\.(?:md|json|ya?ml|py|txt|sh|js|ts|html|csv|sql|toml|xml)(?![A-Za-z0-9_])")
 _ARGUMENTS_RE = re.compile(r"ARGUMENTS:\s*(.*)$", re.S)
-_LOCATOR_LINE_RE = re.compile(r"#L(\d+)$")
+_RULE_LOCATOR_RE = re.compile(r"^(?P<sid>[^#]+)#L(?P<line>\d+)$")   # 规则文档定位里的 会话编号 与 行号
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +130,14 @@ def _pick(cands: List[tuple], project: Optional[str]) -> Optional[Path]:
     return cands[0][1] if len(cands) == 1 else None
 
 
+def _inside(artifacts_base: Path, f: Path) -> bool:
+    """解析后的真实路径仍在快照根目录之内（快照里的软链指向外部时为 False）。"""
+    try:
+        return f.resolve().is_relative_to(Path(artifacts_base).resolve())
+    except OSError:
+        return False
+
+
 def resolve_snapshot_anchor(artifacts_base: Path, rel: str,
                             project: Optional[str] = None) -> Optional[Path]:
     """把一个路径字面量解析成快照内的文件；解析不出或分不清返回 None，绝不读快照外文件。
@@ -152,13 +160,15 @@ def resolve_snapshot_anchor(artifacts_base: Path, rel: str,
     if not base.is_dir():
         return None
     projs = sorted(p for p in base.iterdir() if p.is_dir())
-    hit = _pick([(p.name, p / rel) for p in projs if (p / rel).is_file()], project)
+    hit = _pick([(p.name, p / rel) for p in projs
+                 if (p / rel).is_file() and _inside(base, p / rel)], project)
     if hit or any((p / rel).is_file() for p in projs):
         return hit
     needle = "/" + rel
     suffixed = []
     for p in projs:
-        suffixed += [(p.name, f) for f in p.rglob("*") if f.is_file() and str(f).endswith(needle)]
+        suffixed += [(p.name, f) for f in p.rglob("*")
+                     if f.is_file() and str(f).endswith(needle) and _inside(base, f)]
     return _pick(suffixed, project)
 
 
@@ -197,14 +207,43 @@ def read_snapshot_lines(artifacts_base: Path, rel: str, line,
 
 
 def _doc_file(artifacts_base: Path, rel: str, project: Optional[str]) -> Optional[Path]:
-    """选材记录里的相对路径 → 快照文件：本档路径优先，其次带档名的全库路径。"""
-    if not rel or ".." in Path(rel).parts:
+    """选材记录里的相对路径 → 快照文件：本档路径优先，其次带档名的全库路径。
+
+    只接受快照内的相对路径：绝对路径、带 .. 的路径、解析后落在快照外的（软链）一律不给。
+    """
+    if not rel or ".." in Path(rel).parts or Path(rel).is_absolute() or not project:
         return None
-    cands = ([Path(artifacts_base) / project / rel] if project else []) + [Path(artifacts_base) / rel]
+    cands = [Path(artifacts_base) / project / rel, Path(artifacts_base) / rel]
     for c in cands:
-        if c.is_file():
+        if c.is_file() and _inside(artifacts_base, c):
             return c
     return None
+
+
+def is_behavior_candidate(item: dict) -> bool:
+    """“错误行为候选”：没有产物文档可定位时，把质疑之前的生成动作列为错误产出（error_output）。
+
+    它与同一行的生成动作（generation_action）正文相同、编号不同，互为孪生。别的种类（例如同一行的
+    助手文本）与它没有任何关系。
+    """
+    return item.get("kind") == "error_output" and item.get("source") == ARCHIVE
+
+
+def _generation_actions(events: List[dict], sid: str) -> List[tuple]:
+    """质疑之前的生成动作及其定位，[(事件, 定位), …]。
+
+    一行归档里并行发了多个写文件/命令调用时，第二个起在定位后加 a1、a2…——否则它们定位相同、
+    编号相同，会互相顶掉。
+    """
+    seen: Dict[object, int] = {}
+    out: List[tuple] = []
+    for ev in events or []:
+        if ev.get("kind") != "tool_use" or ev.get("tool") not in GENERATION_TOOLS:
+            continue
+        n = seen.get(ev.get("line_no"), 0)
+        seen[ev.get("line_no")] = n + 1
+        out.append((ev, f"{sid}#L{ev.get('line_no')}" + (f"a{n}" if n else "")))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -277,14 +316,16 @@ def _error_output_items(packet: dict, base: Optional[Path], project: Optional[st
     """错误产出或行为。文档证据优先（锚点、用户引文命中、选中文档）；一份文档都没有时，
     质疑之前的生成动作本身就是被质疑的行为，作为错误行为候选。"""
     items: List[dict] = []
-    located = set()                     # 已定位到行的快照路径
+    located_lines = set()               # 已定位到行的 (快照路径, 行号)：同一份文档的每一行都单独算
+    located_files = set()               # 有定位行的快照路径：这些文档不再整份给出
     sid = packet.get("session_id")
 
     def add_line(rel, line, note, basis) -> None:
         got = read_snapshot_lines(base, rel, line, project=project) if base is not None else None
-        if got is None or got["path"] in located:
+        if got is None or (got["path"], got["line"]) in located_lines:
             return
-        located.add(got["path"])
+        located_lines.add((got["path"], got["line"]))
+        located_files.add(got["path"])
         items.append(_item("error_output", SNAPSHOT, f"{got['path']}:{got['line']}", got["text"],
                            path=got["path"], line=got["line"], note=note, basis=basis,
                            anchor_file=rel, total_lines=got["total_lines"]))
@@ -295,14 +336,14 @@ def _error_output_items(packet: dict, base: Optional[Path], project: Optional[st
         add_line(hit.get("path"), hit.get("line"), hit.get("quote") or "", "用户原话引文逐字命中")
     for doc in packet.get("file_contents") or []:
         f = _doc_file(base, doc.get("path"), project) if base is not None else None
-        if f is None or _display_path(base, f) in located:
+        if f is None or _display_path(base, f) in located_files:
             continue
         try:
             rows = f.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
         shown = _display_path(base, f)
-        located.add(shown)
+        located_files.add(shown)
         items.append(_item("error_output", SNAPSHOT, shown,
                            "\n".join(f"{i}|{row}" for i, row in enumerate(rows, 1)),
                            path=shown, line=None, note="", basis="选中文档，尚未定位到行",
@@ -311,11 +352,9 @@ def _error_output_items(packet: dict, base: Optional[Path], project: Optional[st
         return items
     results = {e.get("tool_use_id"): e for e in packet.get("behavior_events") or []
                if e.get("kind") == "tool_result"}
-    for ev in packet.get("behavior_events") or []:
-        if ev.get("kind") != "tool_use" or ev.get("tool") not in GENERATION_TOOLS:
-            continue
+    for ev, locator in _generation_actions(packet.get("behavior_events"), sid):
         result = results.get(ev.get("tool_use_id"))
-        items.append(_item("error_output", ARCHIVE, f"{sid}#L{ev.get('line_no')}",
+        items.append(_item("error_output", ARCHIVE, locator,
                            _action_text(ev, result), basis="质疑之前的生成动作（没有产物文档可定位）",
                            **_action_fields(ev, result, sid),
                            result=_result_field(result)))
@@ -343,17 +382,24 @@ def _behavior_items(packet: dict, mine: List[dict]) -> List[dict]:
             text += f"\n参数：{m.group(1).strip()}"
         items.append(_item("skill_step", ARCHIVE, f"{sid}#L{e['payload'].get('line_no')}", text,
                            signal="skill.invoke", session_id=sid, line_no=e["payload"].get("line_no"),
-                           ts=e.get("ts")))
+                           ts=e.get("ts"), skill=e["payload"].get("skill")))
     results = {e.get("tool_use_id"): e for e in packet.get("behavior_events") or []
                if e.get("kind") == "tool_result"}
+    # 同一行里第二段起的助手文本在定位后加 t1、t2…，与第一段、与同一行的工具调用互不顶替
+    actions = {id(ev): locator for ev, locator in
+               _generation_actions(packet.get("behavior_events") or [], sid)}
+    text_seen: Dict[object, int] = {}
     for ev in packet.get("behavior_events") or []:
         if ev.get("kind") == "text":
-            items.append(_item("skill_step", ARCHIVE, f"{sid}#L{ev.get('line_no')}", ev.get("text", ""),
+            n = text_seen.get(ev.get("line_no"), 0)
+            text_seen[ev.get("line_no")] = n + 1
+            locator = f"{sid}#L{ev.get('line_no')}" + (f"t{n}" if n else "")
+            items.append(_item("skill_step", ARCHIVE, locator, ev.get("text", ""),
                                signal="assistant_text", session_id=sid, line_no=ev.get("line_no"),
                                ts=ev.get("ts"), claimed_paths=_paths(ev.get("text", ""))))
-        elif ev.get("kind") == "tool_use" and ev.get("tool") in GENERATION_TOOLS:
+        elif id(ev) in actions:
             result = results.get(ev.get("tool_use_id"))
-            items.append(_item("generation_action", ARCHIVE, f"{sid}#L{ev.get('line_no')}",
+            items.append(_item("generation_action", ARCHIVE, actions[id(ev)],
                                _action_text(ev, result), input=ev.get("input") or {},
                                **_action_fields(ev, result, sid), result=_result_field(result)))
     return items
@@ -379,15 +425,18 @@ def _feedback_items(mine: List[dict], corr_line: int) -> List[dict]:
     return out
 
 
-def _rule_items(rules: List[dict], mine: List[dict]) -> List[dict]:
-    invokes = {e["payload"].get("line_no"): e for e in mine if e.get("kind") == "skill.invoke"}
+def _rule_items(rules: List[dict], events: List[dict]) -> List[dict]:
+    """规则文档的证据条目。来自会话注入的规则，按定位里的（会话编号, 行号）在全部事件里找它自己的
+    skill 调用——多会话并案时规则可能来自另一个会话，不能只按行号在当前会话里找。"""
+    invokes = {(e.get("session_id"), (e.get("payload") or {}).get("line_no")): e
+               for e in events or [] if e.get("kind") == "skill.invoke"}
     items = []
     for doc in rules or []:
-        m = _LOCATOR_LINE_RE.search(doc.get("locator") or "")
-        inv = invokes.get(int(m.group(1))) if m else None
+        m = _RULE_LOCATOR_RE.match(doc.get("locator") or "")
+        inv = invokes.get((m.group("sid"), int(m.group("line")))) if m else None
         items.append(_item("skill_rule", doc.get("source") or "", doc.get("locator") or "",
                            doc.get("text") or "", path=doc.get("path"),
-                           historical=bool(doc.get("historical")),
+                           historical=bool(doc.get("historical")), note=doc.get("note"),
                            session_id=inv.get("session_id") if inv else None,
                            line_no=inv["payload"].get("line_no") if inv else None,
                            ts=inv.get("ts") if inv else None))
@@ -405,14 +454,16 @@ def build_packet_evidence(packet: dict, events: List[dict], rules: List[dict],
     mine = [e for e in events or [] if e.get("session_id") == sid]
     corr_line = packet.get("line_no")
     base = Path(artifacts_root) if artifacts_root is not None else None
-    items = [_item("user_verdict", ARCHIVE, f"{sid}#L{corr_line}", packet.get("text") or "",
-                   signal="correction", session_id=sid, line_no=corr_line, ts=packet.get("ts"),
-                   severity=packet.get("severity"))]
+    # 纠偏之前的选项问答是用户更早的拍板：排在纠偏前面进入目录，调查才能判断它有没有被后来的裁决取代
+    items = [_ask_item(ask) for ask in packet.get("earlier_asks") or []]
+    items.append(_item("user_verdict", ARCHIVE, f"{sid}#L{corr_line}", packet.get("text") or "",
+                       signal="correction", session_id=sid, line_no=corr_line, ts=packet.get("ts"),
+                       severity=packet.get("severity")))
     items += [_ask_item(ask) for ask in packet.get("asks") or []]
     items += _error_output_items(packet, base, packet.get("project"))
     items += _behavior_items(packet, mine)
     items += _feedback_items(mine, corr_line)
-    items += _rule_items(rules, mine)
+    items += _rule_items(rules, events)
     return _dedupe(items)
 
 

@@ -370,3 +370,117 @@ def test_skill_step_and_rule_point_back_to_their_lines(tmp_path):
     (rule,) = [i for i in catalog if i["kind"] == "skill_rule"]
     assert rule["locator"] == f"{SID}#L3" and rule["historical"] is True
     assert rule["ts"] == "2026-11-28T10:55:00.735Z" and rule["text"].endswith("旧规则")
+
+
+# ---------------------------------------------------------------------------
+# 整体评审（2026-12-04）复现出来的问题
+# ---------------------------------------------------------------------------
+
+def test_all_anchors_and_quote_hits_of_one_document_are_kept(tmp_path):
+    # 同一份文档里的多条锚点、引文命中都要留下。此前按“文件”去重，每个纠偏包每份文档只留第一条：
+    # 真实数据里 27 个纠偏包共丢了 29 条定位行（例如 M3/module-design.md 的 :39、:65 被 :56 挡掉）
+    p, art = _incident_session(tmp_path)
+    events, pkt = _packet(p, art)
+    pkt["anchors"] = [{"file": DOC, "line": 1, "note": "标题"}, {"file": DOC, "line": 3, "note": "表头分隔"}]
+    items = build_packet_evidence(pkt, events, [], art)
+    located = [i for i in items if i["kind"] == "error_output" and i.get("line") is not None]
+    assert [(i["line"], i["note"]) for i in located] == [
+        (1, "标题"), (3, "表头分隔"), (4, "不实现保存、删除、防重放")]     # 第 4 行来自用户引文命中
+    assert len({i["id"] for i in located}) == 3
+    # 这份文档已经有定位行，就不再整份重复给出
+    assert not [i for i in items if i["kind"] == "error_output" and i.get("line") is None]
+
+
+def test_evidence_never_reads_outside_the_snapshot(tmp_path):
+    # 绝对路径、快照里指向外部的软链，都不能把快照外的文件当证据读出来
+    from collector.evidence import _doc_file
+    base = tmp_path / "art"
+    outside = tmp_path / "live-repo" / "secret.md"
+    outside.parent.mkdir()
+    outside.write_text("快照外内容", encoding="utf-8")
+    doc = base / "proj-a" / ".pev" / "r1" / "module" / "output" / "M1" / "m.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("快照内内容", encoding="utf-8")
+    (base / "proj-a" / ".pev" / "r1" / "link.md").symlink_to(outside)
+    assert _doc_file(base, str(outside), "proj-a") is None
+    assert _doc_file(base, "../../live-repo/secret.md", "proj-a") is None
+    assert resolve_snapshot_anchor(base, ".pev/r1/link.md") is None
+    assert resolve_snapshot_anchor(base, str(outside)) is None
+    assert resolve_snapshot_anchor(base, ".pev/r1/module/output/M1/m.md") == doc
+    assert _doc_file(base, ".pev/r1/module/output/M1/m.md", "proj-a") == doc
+
+
+def test_rule_item_keeps_its_own_session_when_another_session_has_an_invoke_on_that_line(tmp_path):
+    # 多会话并案时规则文档来自事发会话。当前包所在的会话恰好在同一行也有 skill 调用时，
+    # 不能把它的会话编号和时间挂到这条规则上
+    p, art = _incident_session(tmp_path)                 # 会话 SID 的注入在第 3 行
+    events = parse_session_file(p)
+    other = {"kind": "skill.invoke", "session_id": "sess-other", "dedupe_key": "x",
+             "ts": "2026-12-01T00:00:00Z",
+             "payload": {"skill": "module-design", "line_no": 3, "text": "另一个会话同一行的注入"}}
+    rules = [{"path": "/skills/module-design/SKILL.md", "text": "事发会话的规则", "source": "会话注入",
+              "locator": f"{SID}#L3", "historical": True}]
+    pkt = {"hash": "h", "session_id": "sess-other", "line_no": 9, "text": "纠偏",
+           "behavior_events": [], "evidence": {}}
+    (rule,) = [i for i in build_packet_evidence(pkt, events + [other], rules, None)
+               if i["kind"] == "skill_rule"]
+    assert rule["session_id"] == SID and rule["ts"] == "2026-11-28T10:55:00.735Z"
+
+
+def test_parallel_tool_calls_and_text_blocks_on_one_line_get_distinct_ids(tmp_path):
+    # 一行归档里并行发了两个 Write、还有两段文本：不能因为行号相同就互相顶掉（编号由定位算出）
+    p = make_session(tmp_path, WD, SID)
+    add_user_typed(p, "开始", line_uuid="u1")
+    add_assistant(p, [{"type": "text", "text": "先写脚本"}, {"type": "text", "text": "再写配置"},
+                      {"type": "tool_use", "id": "w1", "name": "Write",
+                       "input": {"file_path": "/tmp/a.py", "content": "a"}},
+                      {"type": "tool_use", "id": "w2", "name": "Write",
+                       "input": {"file_path": "/tmp/b.py", "content": "b"}}])
+    add_user_tool_result(p, "w1", "ok a")
+    add_user_tool_result(p, "w2", "ok b")
+    add_user_typed(p, "为什么写两个文件？？", line_uuid="u2")
+    events = parse_session_file(p)
+    (pkt,) = collect_packets(events, p)
+    items = build_packet_evidence(pkt, events, [], None)
+    actions = [i for i in items if i["kind"] == "generation_action"]
+    assert [(i["locator"], i["result"]["text"]) for i in actions] == [
+        (f"{SID}#L4", "ok a"), (f"{SID}#L4a1", "ok b")]
+    assert [(i["text"], i["locator"]) for i in items if i["kind"] == "skill_step"] == [
+        ("先写脚本", f"{SID}#L4"), ("再写配置", f"{SID}#L4t1")]
+    # 没有产物文档时，每个动作各有一条“行为候选”，定位与各自的动作相同
+    assert [i["locator"] for i in items if i["kind"] == "error_output"] == [f"{SID}#L4", f"{SID}#L4a1"]
+    assert len({i["id"] for i in items}) == len(items)
+
+
+def test_ask_answers_before_the_correction_enter_the_catalog(tmp_path):
+    # 用户在流程中途先通过选项问答拍过板、skill 的产出后来违背了它：这份早期问答必须进证据目录，
+    # 调查才能判断它有没有被后来的裁决取代。它单独存放，缺陷分析的提示词不变
+    from collector.discover import render_prompt
+    p = make_session(tmp_path, WD, SID)
+    add_user_typed(p, "进行设计", line_uuid="u1")
+    add_assistant(p, [{"type": "tool_use", "id": "q0", "name": "AskUserQuestion", "input": {"questions": [
+        {"question": "设计深度？", "header": "h", "options": [{"label": "详细"}, {"label": "概要"}]}]}}])
+    add_user_tool_result(p, "q0", 'The user answered: "设计深度？"="概要"')
+    add_assistant(p, [{"type": "text", "text": "已按概要完成设计"}])
+    add_user_typed(p, "为什么写成了详细设计？？", line_uuid="u2")
+    events = parse_session_file(p)
+    (pkt,) = collect_packets(events, p)
+    assert [a["payload"]["answers"] for a in pkt["earlier_asks"]] == [{"设计深度？": "概要"}]
+    without = {k: v for k, v in pkt.items() if k != "earlier_asks"}
+    assert pkt["asks"] == [] and render_prompt(pkt) == render_prompt(without)     # 分析提示词一字不差
+    verdicts = [i for i in build_packet_evidence(pkt, events, [], None) if i["kind"] == "user_verdict"]
+    assert [i["signal"] for i in verdicts] == ["ask_answer", "correction"]     # 早期问答排在纠偏前面
+    assert verdicts[0]["questions"][0]["options"] == ["详细", "概要"]
+    assert verdicts[0]["locator"] == f"{SID}#L5"
+
+
+def test_rule_read_after_the_fact_is_carried_with_its_warning(tmp_path):
+    # 会话没运行过 skill 时事后读到的规则：原样进目录，但带着“不是事发版本”的标记和说明
+    p, art = _incident_session(tmp_path)
+    events = parse_session_file(p)
+    _, pkt = _packet(p, art)
+    rules = [{"path": "x/SKILL.md", "text": "事后提交里的规则", "source": "git abc123",
+              "locator": "abc123:x/SKILL.md", "historical": False, "note": "会话没有运行对象卡 skill"}]
+    (rule,) = [i for i in build_packet_evidence(pkt, events, rules, art) if i["kind"] == "skill_rule"]
+    assert rule["historical"] is False and rule["note"] == "会话没有运行对象卡 skill"
+    assert rule["text"] == "事后提交里的规则"

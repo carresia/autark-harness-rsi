@@ -630,8 +630,11 @@ def collect_packets(events: List[dict], session_path: Path,
         ln = p["line_no"]
         nxt = next((t for t in typed_lines if t > ln), None)
         replies, files = _scan_window(session_path, ln, nxt)
-        asks = [e for e in events if e["kind"] == "user.ask_answer"
-                and ln < (e["payload"].get("line_no") or 0) and (nxt is None or e["payload"]["line_no"] < nxt)]
+        ask_line = lambda e: e["payload"].get("line_no") or 0      # noqa: E731
+        asks = [e for e in events if e["kind"] == "user.ask_answer" and ln < ask_line(e)
+                and (nxt is None or ask_line(e) < nxt)]
+        # 纠偏之前的问答是更早的拍板：单独存放，只进证据目录，不改变缺陷分析的提示词
+        earlier_asks = [e for e in events if e["kind"] == "user.ask_answer" and ask_line(e) < ln]
 
         behavior_events = collect_behavior_events(session_path, typed_lines, ln)
         behavior_text, behavior_note = "", "会话首条发言，之前无行为"
@@ -666,6 +669,7 @@ def collect_packets(events: List[dict], session_path: Path,
             "ref_session_ids": ref_sids,
             "evidence": evidence,
             "project": proj, "artifact_root": root, "behavior_events": behavior_events,
+            "earlier_asks": earlier_asks,
         })
     return packets
 
