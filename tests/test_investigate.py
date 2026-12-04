@@ -388,6 +388,36 @@ def test_located_with_a_missing_evidence_list_is_downgraded():
     assert result["status_sources"] == {"model": "located", "code": "partial"}
 
 
+def _with_candidate_twin():
+    """真实数据的形状：同一行工具调用在目录里有两条证据——“行为候选”（error_output，没有产物文档
+    可定位时的候选）和“生成动作”（generation_action），正文相同、编号不同。"""
+    catalog = _catalog()
+    cand = dict(catalog[1], id="E-cand", kind="error_output", source="归档会话", line=None,
+                basis="质疑之前的生成动作（没有产物文档可定位）")
+    return catalog[:1] + [cand] + catalog[1:]          # 候选排在生成动作前面（与真实目录顺序一致）
+
+
+def test_twin_id_cited_for_an_action_resolves_to_the_generation_action():
+    # 2026-12-04 真实运行：模型把“行为候选”的编号填进了 action_evidence_ids（同一行的调用在目录里
+    # 有两个编号），代码按种类不符丢弃，报告里“实际生成动作”成了“（缺）”。同一行的两个编号指的是
+    # 同一次调用，引了另一个就按另一个算
+    result = _validate(_located(root_cause={"action_evidence_ids": ["E-cand"]}), catalog=_with_candidate_twin())
+    assert result["root_cause"]["action_evidence_ids"] == ["E-act"]
+    assert result["root_cause"]["status"] == "located"
+    assert result["root_cause"]["missing_evidence"] == []
+
+    # 没有产物文档时反过来也一样：模型把生成动作的编号填进了 output_evidence_ids
+    only_candidate = [item for item in _with_candidate_twin() if item["id"] != "E-out"]
+    result = _validate(_located(root_cause={"output_evidence_ids": ["E-act"]}), catalog=only_candidate)
+    assert result["root_cause"]["output_evidence_ids"] == ["E-cand"]
+    assert result["root_cause"]["status"] == "located"
+
+    # 不是同一行的编号仍然不能互换：拿 skill 步骤当生成动作照样算无效引用
+    result = _validate(_located(root_cause={"action_evidence_ids": ["E-step"]}), catalog=_with_candidate_twin())
+    assert result["root_cause"]["action_evidence_ids"] == []
+    assert result["root_cause"]["status"] == "partial"
+
+
 def test_unknown_cause_category_cannot_be_located():
     result = _validate(_located(cause_category="模型自创的类别"))
     assert result["cause_category"] is None and result["root_cause"]["status"] == "partial"

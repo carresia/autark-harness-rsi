@@ -309,8 +309,13 @@ def _time_key(item: dict):
     return (str(item.get("ts") or ""), str(item.get("session_id") or ""), item.get("line_no") or 0)
 
 
-def _refs(raw, kind: Optional[str], by_id: Dict[str, dict], problems: List[str], label: str) -> List[str]:
-    """模型引用的证据编号 → 目录里真实存在、种类相符的编号；其余丢弃并记下原因。"""
+def _refs(raw, kind: Optional[str], by_id: Dict[str, dict], problems: List[str], label: str,
+          twin: Optional[Dict[str, str]] = None) -> List[str]:
+    """模型引用的证据编号 → 目录里真实存在、种类相符的编号；其余丢弃并记下原因。
+
+    twin：同一次工具调用在目录里有两个编号（“行为候选”和“生成动作”，定位相同）。模型引了其中
+    一个而字段要的是另一个时，按同一定位的那个算——它们指的是同一次调用，不是引错了证据。
+    """
     if isinstance(raw, str):
         raw = [raw]
     if not isinstance(raw, list):
@@ -318,6 +323,10 @@ def _refs(raw, kind: Optional[str], by_id: Dict[str, dict], problems: List[str],
     kept: List[str] = []
     for i in raw:
         item = by_id.get(i) if isinstance(i, str) else None
+        if item is not None and kind is not None and item.get("kind") != kind and twin:
+            other = twin.get(i)
+            if other in by_id and by_id[other].get("kind") == kind:
+                item, i = by_id[other], other
         if item is not None and (kind is None or item.get("kind") == kind):
             if i not in kept:
                 kept.append(i)
@@ -375,10 +384,18 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
             final.append(p["superseded_by"])
 
     # 2. 根因链四环的引用
+    # 同一行的“行为候选”（error_output）与“生成动作”（generation_action）互为孪生编号
+    action_at = {item.get("locator"): item.get("id") for item in catalog or []
+                 if item.get("kind") == "generation_action"}
+    twin: Dict[str, str] = {}
+    for item in catalog or []:
+        if item.get("kind") == "error_output" and item.get("locator") in action_at:
+            twin[item.get("id")] = action_at[item.get("locator")]
+            twin[action_at[item.get("locator")]] = item.get("id")
     chain: Dict[str, object] = {}
     complete = bool(final)
     for field, kind, gap_text in _CHAIN:
-        kept = _refs(root.get(field), kind, by_id, problems, "根因链")
+        kept = _refs(root.get(field), kind, by_id, problems, "根因链", twin)
         chain[field] = (kept[0] if kept else None) if field == "step_evidence_id" else kept
         if not kept:
             gaps.append(gap_text)
