@@ -10,4 +10,4 @@
 
 用法一句话：填对象卡 → 随时唤醒收集日志 → 整理成案例 → 出改法出考题 → 沙箱重考出建议书，人拍板才部署。
 
-当前状态：P0（收集器）+ P1（整理器/卷宗）已完成——`./rsi collect` 归档种子会话与产物快照；`./rsi distill --skill module-design` 一条命令**全自动**发现立案（deepseek 判断，token 限额可配、缓存幂等），18 案五件套卷宗在 `.data/cases/`（d3/d4 零人工输入被自动发现并锚定 M1:53/M3:57）。severe 案通知落 `.data/notices/`。下一步 P2（出题出改法），见 PLAN.md §4 分期路线。
+当前状态：P0（收集器）已完成。P1 输出根因调查报告（问题总目录 `.data/cases/index.md`，每案一份 `report.md` 和 `case.json`），**尚未完成**：2026-12-04 用真实归档验收，六项里通过三项，d3/d4 各自独立报告、d4 裁决反转、删除证据降级三项未通过或未验证，逐项结果见 SPEC 的「P1 验收」。`./rsi collect` 归档会话与产物快照；`./rsi distill --skill module-design` 一条命令全自动发现并调查（deepseek 判断，token 限额可配，缓存幂等）。现有 13 案全部是部分定位，没有案卷可以进入 P2。
