@@ -1,6 +1,7 @@
-"""跨会话拼接：信号①（human 行显式引用 session ID）+ 信号③（.pev 轮次/阶段键共享），种子 BFS 闭包（FR-D6）。
+"""跨会话候选关联：信号①（human 行显式引用 session ID）+ 信号③（.pev 轮次/阶段键共享）（FR-D6，CON-6）。
 
-任一信号命中即连边（2026-12-03 用户拍板：不分配对）；discovery 里照实记录每条边命中的信号。
+任一信号命中即连边（2026-12-03 用户拍板：不分配对）。这些边只负责召回可能相关的会话，
+不沿边扩散，也不决定并案；是否同一个问题由 investigate.group_same_problem 逐边用证据确认。
 """
 import json
 import re
@@ -75,19 +76,9 @@ def build_graph(archive_root: Path) -> dict:
     return {"sessions": sessions, "edges": edges}
 
 
-def cluster(seed_sids: List[str], graph: dict) -> dict:
-    sessions = graph["sessions"]
-    todo = [s for s in seed_sids if s in sessions]
-    seen, used_edges = set(todo), []
-    while todo:
-        cur = todo.pop()
-        for e in graph["edges"]:
-            if e["a"] != cur and e["b"] != cur:
-                continue
-            if e not in used_edges:
-                used_edges.append(e)
-            other = e["b"] if e["a"] == cur else e["a"]
-            if other not in seen:
-                seen.add(other)
-                todo.append(other)
-    return {"sessions": sorted(seen), "edges": used_edges}
+
+
+def candidate_edges(seed_ids: List[str], graph: dict) -> List[dict]:
+    """与给定会话直接相连的候选边（信号①/③），按会话编号固定顺序；不沿边扩散。"""
+    seeds = set(seed_ids or [])
+    return [e for e in graph.get("edges", []) if e["a"] in seeds or e["b"] in seeds]

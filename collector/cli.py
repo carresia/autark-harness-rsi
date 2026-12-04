@@ -98,7 +98,7 @@ def _distill(args) -> int:
     from collector.llm import (AnalysisCache, DeepSeekClient, LLMError,
                                UsageTracker, load_llm_config)
     from collector.snapshots import iter_decisions
-    from collector.stitch import build_graph, cluster
+    from collector.stitch import build_graph, candidate_edges
     from collector.store import init_db, insert_events, load_events
 
     card = load_card(Path(args.targets_dir) / f"{args.skill}.yaml")
@@ -162,7 +162,11 @@ def _distill(args) -> int:
         proj = next((n for n, sids in sessions_by_proj.items() if seed in sids), None)
         if proj is None:
             continue
-        cl = cluster([seed], graph)
+        cand = candidate_edges([seed], graph)
+        linked = {seed}
+        for e in cand:
+            linked.update((e["a"], e["b"]))
+        cl = {"sessions": sorted(linked), "edges": cand}   # 候选边只作发现记录，不代表并案
         if seed not in fingerprint_cache:
             invokes = [e["payload"]["text"] for e in all_events
                        if e["kind"] == "skill.invoke" and e["session_id"] == seed]
