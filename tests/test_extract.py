@@ -106,8 +106,19 @@ def test_correction_severity_and_acceptance(tmp_path):
     evs = parse_session_file(p)
     corr = {e["dedupe_key"]: e["payload"]["severity"] for e in evs if e["kind"] == "user.correction"}
     assert corr == {"stupid-1": "severe", "d3-1": "high", "q-1": "normal"}
-    acc = [e["dedupe_key"] for e in evs if e["kind"] == "user.acceptance"]
-    assert acc == ["ok-1", "good-1"]
+    # done/继续 只表示验收通过，不等于夸赞；明确夸赞另记 positive_feedback，
+    # 否则 P2 会把一句“很好”当成验收信号去用（FR-D3）
+    assert [e["dedupe_key"] for e in evs if e["kind"] == "user.acceptance"] == ["ok-1"]
+    assert [e["dedupe_key"] for e in evs if e["kind"] == "user.positive_feedback"] == ["good-1"]
+
+
+def test_same_message_can_be_correction_and_praise(tmp_path):
+    # 一句话里先夸后纠偏时两种信号都要留：事件按类型分开去重，不能互相顶掉
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "很好，但是为什么还保留了元数据？", line_uuid="mix-1")
+    evs = parse_session_file(p)
+    assert sorted(e["kind"] for e in evs if e["dedupe_key"] == "mix-1") == [
+        "user.correction", "user.positive_feedback", "user.typed"]
 
 
 # ---- Task 3: 工具事件 ----
@@ -124,6 +135,26 @@ def test_patch_applied_write_edit(tmp_path):
     assert set(patches) == {"Write", "Edit"}
     assert patches["Write"]["content"] == "{}"
     assert patches["Edit"]["old_string"] == "a" and patches["Edit"]["new_string"] == "b"
+
+def test_multiedit_and_skill_invoke_have_source_locators(tmp_path):
+    # 根因报告要能指回归档里的具体位置：MultiEdit 写入的内容不能漏收，skill 注入要带真实行号
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "开始设计", line_uuid="t-1")
+    add_user_typed(p, "Base directory for this skill: /x/module-design\n# Module Design\n规则正文",
+                   is_meta=True, line_uuid="inj-2")
+    edits = [{"old_string": "a", "new_string": "b"}, {"old_string": "c", "new_string": "d"}]
+    add_assistant(p, [{"type": "tool_use", "id": "me-1", "name": "MultiEdit",
+                       "input": {"file_path": "/x/state.json", "edits": edits}}])
+    evs = parse_session_file(p)
+    patches = [e["payload"] for e in evs if e["kind"] == "patch.applied"]
+    assert len(patches) == 1
+    assert patches[0]["tool"] == "MultiEdit"
+    assert patches[0]["input"] == {"file_path": "/x/state.json", "edits": edits}
+    inv = [e for e in evs if e["kind"] == "skill.invoke"][0]
+    assert inv["payload"]["line_no"] == 4
+    # 行号必须真的指到归档里那一行注入，不是一个碰巧相等的数
+    assert "Base directory for this skill" in p.read_text().splitlines()[inv["payload"]["line_no"] - 1]
+
 
 def test_validate_run_paired_result(tmp_path):
     p = make_session(tmp_path, WD, "sid00001")

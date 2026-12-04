@@ -12,7 +12,8 @@ INJECTION_MARK = "Base directory for this skill"
 SEVERE_WORDS = ["愚蠢", "傻逼", "离谱", "荒谬"]
 HIGH_WORDS = ["错误", "不需要", "不要", "不许", "必须", "不行", "！！"]
 NORMAL_WORDS = ["为什么", "为啥", "啥", "什么", "怎么", "？", "?"]
-ACCEPTANCE_WORDS = ["done", "确认交付", "收货", "验收通过", "很好", "做得好", "做的好", "比较好", "不错"]
+ACCEPTANCE_WORDS = ["done", "继续", "确认交付", "收货", "验收通过"]
+PRAISE_WORDS = ["很好", "做得好", "做的好", "比较好", "不错"]
 
 ANSWER_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"')
 
@@ -31,6 +32,10 @@ def correction_tier(text: str) -> Optional[str]:
 def is_acceptance(text: str) -> bool:
     lowered = text.lower()
     return any(w in lowered for w in ACCEPTANCE_WORDS)
+
+
+def is_praise(text: str) -> bool:
+    return any(w in text for w in PRAISE_WORDS)
 
 
 def _parse_answers(raw_result: str, questions: List[dict]) -> tuple:
@@ -110,7 +115,7 @@ def parse_session_file(path: Path) -> List[dict]:
                                 "options": [opt.get("label", "") for opt in q.get("options", [])],
                             })
                         pending_asks[b.get("id")] = qs
-                    elif name in ("Write", "Edit"):
+                    elif name in ("Write", "Edit", "MultiEdit"):
                         payload = {"tool": name, "file_path": inp.get("file_path"),
                                    "input": inp}
                         if name == "Write":
@@ -171,6 +176,7 @@ def parse_session_file(path: Path) -> List[dict]:
                         "text": text,
                         "release_id": m.group(1) if m else None,
                         "is_sidechain": bool(o.get("isSidechain")),
+                        "line_no": line_no,
                     },
                 })
                 continue
@@ -193,6 +199,12 @@ def parse_session_file(path: Path) -> List[dict]:
                 if is_acceptance(text):
                     events.append({
                         "kind": "user.acceptance", "session_id": session_id, "ts": ts,
+                        "dedupe_key": dedupe_key,
+                        "payload": {"text": text, "line_no": line_no},
+                    })
+                if is_praise(text):
+                    events.append({
+                        "kind": "user.positive_feedback", "session_id": session_id, "ts": ts,
                         "dedupe_key": dedupe_key,
                         "payload": {"text": text, "line_no": line_no},
                     })
