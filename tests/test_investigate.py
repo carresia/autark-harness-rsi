@@ -191,12 +191,12 @@ def test_merge_answers_cached_and_limit_respected(tmp_path):
     merger, stats = FakeMerger({(_v(A11), _v(B22)): YES_M1}), {}
     first = _group(tmp_path, world, merger, stats=stats)
     assert len(first) == 1 and len(merger.calls) == 1
-    assert stats == {"merge_calls": 1}
+    assert stats == {"merge_calls": 1, "merge_skipped": 0}
 
     again = FakeMerger({})
     second = _group(tmp_path, world, again, stats=stats)
     assert again.calls == [] and second == first
-    assert stats == {"merge_calls": 1, "merge_cache_hits": 1}
+    assert stats == {"merge_calls": 1, "merge_cache_hits": 1, "merge_skipped": 0}
 
     # 没有缓存又已超当日限额：发不出请求，就不并案，也不报错
     usage = UsageTracker(tmp_path / "u-limited")
@@ -374,6 +374,9 @@ def test_missing_constraint_needs_step_and_checked_rules():
     noted = _validate(_located(**base, root_cause={
         "explanation": "", "missing_evidence": ["步骤 E-step 本应覆盖该约束"]}))
     assert noted["root_cause"]["status"] == "located"
+    # 这条记录并入因果说明，不留在补证清单里：已定位案卷的补证清单恒为空，P2 入口才放得行
+    assert noted["root_cause"]["missing_evidence"] == []
+    assert "步骤 E-step 本应覆盖该约束" in noted["root_cause"]["explanation"]
     no_rules = _validate(_located(**base, root_cause={"rule_evidence_ids": [],
                                                       "explanation": "步骤 E-step 本应覆盖"}))
     assert no_rules["root_cause"]["status"] == "partial"
@@ -408,7 +411,9 @@ def test_twin_id_cited_for_an_action_resolves_to_the_generation_action():
 
     # 没有产物文档时反过来也一样：模型把生成动作的编号填进了 output_evidence_ids
     only_candidate = [item for item in _with_candidate_twin() if item["id"] != "E-out"]
-    result = _validate(_located(root_cause={"output_evidence_ids": ["E-act"]}), catalog=only_candidate)
+    result = _validate(_located(root_cause={"output_evidence_ids": ["E-act"]},
+                                timeline_evidence_ids=["E-later", "E-act", "E-cand"]),
+                       catalog=only_candidate)
     assert result["root_cause"]["output_evidence_ids"] == ["E-cand"]
     assert result["root_cause"]["status"] == "located"
 
@@ -519,3 +524,88 @@ def test_merge_view_is_compact_and_skips_behavior_candidates():
     assert "[E-b]" not in view and "[E-acc]" not in view
     assert "[E-v]" in view and "[E-doc]" in view and "[E-act]" in view
     assert len(view) <= 4_200
+
+
+# ---------------------------------------------------------------------------
+# 整体评审（2026-12-04）复现出来的问题
+# ---------------------------------------------------------------------------
+
+def test_action_text_is_not_hidden_by_an_assistant_text_on_the_same_line():
+    # 同一行归档里既有助手文本（skill 步骤）又有工具调用（生成动作）时，两者正文并不相同：
+    # 不能把生成动作的正文换成“正文与某条文本相同”，也不能在并案视图里把它丢掉
+    catalog = _catalog() + [{"id": "E-text30", "kind": "skill_step", "source": "归档会话",
+                             "locator": f"{S}#L30", "text": "我正在生成正式交付物",
+                             "session_id": S, "line_no": 30, "ts": "2026-11-29T09:29:00Z"}]
+    prompt = render_investigation_prompt(catalog)
+    assert "[E-act] generation_action" in prompt and "Bash python3 -I /tmp/render.py" in prompt
+    assert "正文与 E-text30 相同" not in prompt
+    assert "[E-act]" in _merge_view(catalog) and "Bash python3 -I /tmp/render.py" in _merge_view(catalog)
+
+
+def test_unknown_timeline_id_blocks_located():
+    # 时间线里的无效编号同样要让状态降级，和 P2 入口一致。评审复现过：状态 located、补证清单非空、P2 拒收
+    result = _validate(_located(timeline_evidence_ids=["E-act", "E-ghost"]))
+    assert result["root_cause"]["status"] == "partial"
+    assert result["root_cause"]["missing_evidence"] == ["时间线引用了无效证据编号 E-ghost（目录里没有，或种类不符）"]
+
+
+def test_honest_partial_answer_is_not_told_it_claimed_located():
+    # 模型如实报 partial 并列出缺项：不能写“模型报了已定位”。只有模型报 located 又列缺项时才写
+    # 降级说明，并且排在它列出的缺项前面
+    result = _validate(_located(root_cause={"status": "partial", "missing_evidence": ["缺 A", "缺 B"]}))
+    assert result["root_cause"]["missing_evidence"] == ["缺 A", "缺 B"]
+    result = _validate(_located(root_cause={"status": "located", "missing_evidence": ["缺 A"]}))
+    assert result["root_cause"]["status"] == "partial"
+    assert result["root_cause"]["missing_evidence"][0].startswith("模型报了已定位")
+    assert result["root_cause"]["missing_evidence"][1] == "缺 A"
+
+
+@pytest.mark.parametrize("value", [[{"id": "E-1"}], "E-1", 5, {"E-1": 1}])
+def test_merge_answer_with_malformed_evidence_ids_is_rejected_without_raising(tmp_path, value):
+    world = _world([(A, 11, True), (B, 22, True)], links=[(A, B)])
+    merger = FakeMerger({(_v(A11), _v(B22)): {"same_problem": True, "evidence_ids": value,
+                                              "reason": "x"}})
+    assert _hashes(_group(tmp_path, world, merger)) == [[A11], [B22]]
+
+
+@pytest.mark.parametrize("bad", [
+    {"superseded_verdicts": 123},
+    {"superseded_verdicts": {"E-earlier": "E-later"}},
+    {"superseded_verdicts": [{"evidence_id": ["E-earlier"], "superseded_by": "E-later"}]},
+    {"superseded_verdicts": [None, "E-earlier"]},
+    {"final_verdict_evidence_ids": {"E-later": 1}, "timeline_evidence_ids": {"E-act": 1},
+     "root_cause": {"status": "located", "step_evidence_id": {"a": 1},
+                    "output_evidence_ids": [None, ["E-out"]], "missing_evidence": "缺 A"}},
+])
+def test_investigation_answer_with_malformed_fields_does_not_raise(bad):
+    result = validate_investigation(_located(**bad), _catalog(), FP_GIT)
+    assert isinstance(result, dict) and result["root_cause"]["status"] in ("located", "partial", "unresolved")
+    if "superseded_verdicts" in bad:
+        assert result["superseded_verdicts"] == [] and result["final_verdict_evidence_ids"] == ["E-later"]
+
+
+def test_pairs_without_a_shared_located_output_are_not_asked(tmp_path):
+    # 代码不可能接受的对（两边没有共有的、定位到行的错误产出）不发请求。真实数据里 220 对一跳候选
+    # 有 211 对属于这种情况，此前每一对都白发了一次付费请求
+    world = _world([(A, 11, True, (M1_53,)), (B, 22, True, (M3_57,))], links=[(A, B)])
+    merger = FakeMerger({(_v(A11), _v(B22)): YES_M1})
+    stats = {}
+    assert _hashes(_group(tmp_path, world, merger, stats=stats)) == [[A11], [B22]]
+    assert merger.calls == [] and stats == {"merge_skipped": 1}
+
+
+def test_sessions_sharing_a_located_output_are_candidates_without_a_graph_edge(tmp_path):
+    # 两条纠偏定位到同一处错误产出：候选图里没有边也要送给模型确认（召回不再只靠候选图）
+    world = _world([(A, 11, True), (B, 22, True)], links=[])          # 默认都指向 M1:53 这处产出
+    merger = FakeMerger({(_v(A11), _v(B22)): YES_M1})
+    (g,) = _group(tmp_path, world, merger)
+    assert g["proposal_hashes"] == [A11, B22] and merger.calls == [(_v(A11), _v(B22))]
+
+
+def test_a_rejected_pair_is_asked_only_once(tmp_path):
+    # 被否决的一对只问一次：组里后来加入的成员再扫到同一个候选时，不重复调用（哪怕只是缓存命中）
+    world = _world([(A, 11, True), (A, 12, True), (B, 22, True)], links=[(A, B)])
+    merger = FakeMerger({(_v(A11), _v(A12)): YES_M1})                 # B22 被 A11、A12 各否决一次
+    groups = _group(tmp_path, world, merger)
+    assert _hashes(groups) == [[A11, A12], [B22]]
+    assert sorted(merger.calls) == sorted([(_v(A11), _v(A12)), (_v(A11), _v(B22)), (_v(A12), _v(B22))])

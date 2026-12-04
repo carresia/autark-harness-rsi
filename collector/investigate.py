@@ -1,8 +1,8 @@
 """问题调查：跨会话并案（FR-D6、CON-6）与根因调查校验（FR-D2/D5/D7）。
 
-并案：候选关联（显式引用会话编号、共享产物阶段路径）和“同一个会话”只负责召回；
-每一条边都由模型对照两边的证据目录确认，代码要求它引出两边共有、且定位到行的同一处错误产出，
-否则不并——只各引一条用户裁决，或两边只是选中了同一份文档，都不算“同一个问题”。
+并案：两条纠偏的证据目录里有共有的、定位到行的同一处错误产出时，才作为候选送给模型确认；
+模型确认并引用这处产出才并，否则不并。只各引一条用户裁决，或两边只是选中了同一份文档，
+都不算“同一个问题”。代码不可能接受的对不发请求。
 模型只判断和引用，不补写证据；并案结果按实际提示词指纹缓存，与选材、分析共用当日限额。
 """
 import hashlib
@@ -10,8 +10,7 @@ import json
 import re
 from typing import Dict, List, Optional
 
-from collector.evidence import ARCHIVE
-from collector.stitch import candidate_edges
+from collector.evidence import is_behavior_candidate
 
 MERGE_PREFIX = "merge"
 # 能支持“同一个问题”的证据种类；验收与夸赞说明的是修正之后的事，不能拿来并案
@@ -84,11 +83,6 @@ def _chat_json(prefix: str, prompt: str, client, cache, usage, token_limit: int,
 _CONTENT_EXCERPT = 1_200                 # 调查视图里 Write 入参 content 的节选长度
 
 
-def _is_behavior_candidate(item: dict) -> bool:
-    """标着“质疑之前的生成动作（没有产物文档可定位）”的错误产出：还没核实，不算并案依据。"""
-    return item.get("kind") == "error_output" and item.get("source") == ARCHIVE
-
-
 def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool = False) -> str:
     """提示词里的证据目录：每条一行“[编号] 类型 定位”，下面是正文节选。
 
@@ -99,7 +93,7 @@ def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool =
     """
     order = _VIEW_ORDER if merge else _INVEST_ORDER
     seq = [(n, item) for n, item in enumerate(items or [])
-           if not merge or (item.get("kind") in MERGE_KINDS and not _is_behavior_candidate(item))]
+           if not merge or (item.get("kind") in MERGE_KINDS and not is_behavior_candidate(item))]
     # 第一遍按优先级决定收哪些（生成动作从离质疑最近的往前收），第二遍按显示顺序渲染
     included, used = [], 0
     for n, item in sorted(seq, key=lambda t: (order.get(t[1].get("kind"), 99),
@@ -115,16 +109,16 @@ def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool =
         used += size + len(str(item.get("locator"))) + 60
     if merge:
         included.sort(key=lambda t: (order.get(t[1].get("kind"), 99), t[0]))
-    lines, shown = [], {}
+    # “正文相同”只存在于行为候选（error_output）和它同一行的生成动作之间。同一行的助手文本
+    # （skill 步骤）与工具调用正文并不相同，不能当成重复项丢掉或改写。
+    lines, candidates = [], {}
     for _, item in included:              # 收哪些已在第一遍定好，这里不再按总量截断
         kind, locator = item.get("kind"), item.get("locator")
-        repeated = locator in shown
-        if merge and kind == "generation_action" and repeated:
-            continue
         text = (item.get("text") or "").strip()
-        if not merge and kind == "generation_action" and repeated:
-            text = f"（正文与 {shown[locator]} 相同）"
-        shown.setdefault(locator, item.get("id"))
+        if is_behavior_candidate(item):
+            candidates[locator] = item.get("id")
+        elif kind == "generation_action" and locator in candidates:
+            text = f"（正文与 {candidates[locator]} 相同）"
         cap = caps.get(kind, _VIEW_DEFAULT_CAP)
         if len(text) > cap:
             text = text[:cap] + f"…（节选，全文 {len(text)} 字符）"
@@ -159,9 +153,10 @@ def _accepted_ids(resp: Optional[dict], ids_a: set, ids_b: set, kinds: Dict[str,
     """
     if not isinstance(resp, dict) or resp.get("same_problem") is not True:
         return None
-    asked = resp.get("evidence_ids") or []
-    valid = [i for i in dict.fromkeys(asked) if isinstance(i, str)
-             and (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS and i not in unlocated]
+    asked = resp.get("evidence_ids")
+    asked = [i for i in asked if isinstance(i, str)] if isinstance(asked, list) else []
+    valid = [i for i in dict.fromkeys(asked)
+             if (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS and i not in unlocated]
     if not any(kinds.get(i) == "error_output" and i in ids_a and i in ids_b for i in valid):
         return None
     if not (set(valid) & ids_a and set(valid) & ids_b):
@@ -181,9 +176,11 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
     """把纠偏按“是不是同一个问题”分组（FR-D6）。
 
     - 只有 established（acknowledged ∧ is_defect）的纠偏各自立为一组的种子；没立案的纠偏只能并入已有的组。
-    - 候选来自 candidate_edges（显式引用会话编号、共享产物阶段路径）和同一个会话，只负责召回。
-    - 每一对候选都要模型确认并引用两侧的证据；确认过的成员可以继续带出下一跳候选，但下一跳单独确认。
-      候选边之间不自动传递。
+    - 候选：两条纠偏的证据目录里有共有的、定位到行的同一处错误产出。代码只接受这一种“同一个问题”的
+      证明，所以没有共有产出的对根本不问模型（stats["merge_skipped"] 记录这种对数）。
+    - 每一对候选都要模型确认并引用这处产出才并；确认过的成员可以继续带出新的候选，但下一跳单独确认。
+    - 被否决的一对只问一次。
+    graph（显式引用会话编号、共享产物阶段路径的候选图）保留在签名里：在这种证明规则下它不改变结果。
     每组返回 seed_hash、proposal_hashes、session_ids、severities、edges、merge_evidence_ids。
     """
     info = {p.get("hash"): p for p in packets or []}
@@ -192,6 +189,7 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
     kinds: Dict[str, str] = {}
     unlocated: set = set()
     ids_by_hash: Dict[str, set] = {}
+    located_outputs: Dict[str, set] = {}
     for h, items in (evidence_by_hash or {}).items():
         ids_by_hash[h] = {item.get("id") for item in items}
         for item in items:
@@ -199,6 +197,12 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
             if (item.get("kind") == "error_output" and item.get("line") is None
                     and not _LOCATED_LINE_RE.search(str(item.get("locator") or ""))):
                 unlocated.add(item.get("id"))
+        located_outputs[h] = {i for i in ids_by_hash[h]
+                              if kinds.get(i) == "error_output" and i not in unlocated}
+
+    def shares(h1: str, h2: str) -> bool:
+        return bool(located_outputs.get(h1) and located_outputs.get(h2)
+                    and located_outputs[h1] & located_outputs[h2])
 
     def confirm(h1: str, h2: str) -> Optional[dict]:
         a, b = sorted((h1, h2))
@@ -211,6 +215,8 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
 
     groups: List[dict] = []
     owner: Dict[str, dict] = {}
+    tried: set = set()                    # 问过模型的（成员, 候选）对，按排序后的编号记
+    skipped: set = set()                  # 没有共有定位产出、没问就跳过的候选对
     for seed in [p for p in order if p.get("established")]:
         if seed["hash"] in owner:
             continue
@@ -222,16 +228,18 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
         todo = [seed]
         while todo:
             cur = todo.pop(0)
-            linked = {cur["session_id"]}
-            for e in candidate_edges([cur["session_id"]], graph):
-                linked.update((e["a"], e["b"]))
             for cand in order:
                 h = cand["hash"]
-                if h == cur["hash"] or h in owner or cand["session_id"] not in linked:
+                if h == cur["hash"] or h in owner:
                     continue
-                if not views.get(h) or views[h] == "（无证据）":
-                    continue                       # 没有证据就没法确认，不并
+                if not shares(cur["hash"], h):
+                    skipped.add(tuple(sorted((cur["hash"], h))))
+                    continue
                 for member in list(group["proposal_hashes"]):
+                    pair = tuple(sorted((member, h)))
+                    if pair in tried or not shares(member, h):
+                        continue
+                    tried.add(pair)
                     edge = confirm(member, h)
                     if edge is None:
                         continue
@@ -246,8 +254,9 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
                     owner[h] = group
                     todo.append(cand)
                     break
+    if stats is not None:
+        stats["merge_skipped"] = len(skipped)
     return groups
-
 
 
 # ---------------------------------------------------------------------------
@@ -346,12 +355,13 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
     """把模型的调查结果规范化成固定结构，并由代码限定 root_cause.status（FR-D7）。
 
     模型负责判断根因和起草；代码负责：
-    - 核对每个证据编号（存在、种类相符），无效的丢弃并记进补证清单；
-    - 模型报“已定位”却同时列出了缺失证据时按部分定位算（补证清单只在根因未完全定位时出现）；
+    - 核对每个证据编号（存在、种类相符），无效的丢弃并记进补证清单；同一行的孪生编号按字段要求的种类解析；
     - 核对裁决取代关系（取代者必须晚于被取代者），被取代的裁决不进入最终有效裁决；
     - 按时间戳和同会话行号排时间线；
     - 检查根因链是否每一环都有可核对引用、规则是否事发版本、缺少约束是否有步骤和检查范围。
-    模型可以把状态往低里报，代码不会替它升级；代码发现缺环或引用错误时一律降级。
+    模型可以把状态往低里报，代码不会替它升级；代码发现缺环或引用错误时一律降级。模型报“已定位”却
+    同时列出缺失的证据时，也按部分定位算。
+    约定：只有 status == located 的案卷 missing_evidence 一定为空——报告、总目录和 P2 入口据此保持一致。
     """
     by_id = {item.get("id"): item for item in catalog or []}
     resp = response if isinstance(response, dict) else {}
@@ -360,13 +370,23 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
     problems: List[str] = []          # 引用错误
     gaps: List[str] = []              # 缺环
 
+    # 同一行的“行为候选”（error_output）与“生成动作”（generation_action）互为孪生编号
+    action_at = {item.get("locator"): item.get("id") for item in catalog or []
+                 if item.get("kind") == "generation_action"}
+    twin: Dict[str, str] = {}
+    for item in catalog or []:
+        if is_behavior_candidate(item) and item.get("locator") in action_at:
+            twin[item.get("id")] = action_at[item.get("locator")]
+            twin[action_at[item.get("locator")]] = item.get("id")
+
     # 1. 用户裁决与取代关系
     final = _refs(resp.get("final_verdict_evidence_ids"), "user_verdict", by_id, problems, "最终裁决")
     superseded, bad = [], []
-    for entry in resp.get("superseded_verdicts") or []:
+    raw_pairs = resp.get("superseded_verdicts")
+    for entry in (raw_pairs if isinstance(raw_pairs, list) else []):
         pair = entry if isinstance(entry, dict) else {}
         e, s = pair.get("evidence_id"), pair.get("superseded_by")
-        ok = (e in by_id and s in by_id and e != s
+        ok = (isinstance(e, str) and isinstance(s, str) and e in by_id and s in by_id and e != s
               and by_id[e].get("kind") == "user_verdict" and by_id[s].get("kind") == "user_verdict"
               and _time_key(by_id[e]) < _time_key(by_id[s]))
         if ok:
@@ -376,7 +396,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
             bad.append(entry)
     if bad:
         problems.append("裁决取代关系无效（编号不是用户裁决，或取代者不晚于被取代者）："
-                        + json.dumps(bad, ensure_ascii=False)[:300])
+                        + json.dumps(bad, ensure_ascii=False, default=str)[:300])
     superseded_ids = {p["evidence_id"] for p in superseded}
     final = [i for i in final if i not in superseded_ids]
     for p in superseded:
@@ -384,69 +404,61 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
             final.append(p["superseded_by"])
 
     # 2. 根因链四环的引用
-    # 同一行的“行为候选”（error_output）与“生成动作”（generation_action）互为孪生编号
-    action_at = {item.get("locator"): item.get("id") for item in catalog or []
-                 if item.get("kind") == "generation_action"}
-    twin: Dict[str, str] = {}
-    for item in catalog or []:
-        if item.get("kind") == "error_output" and item.get("locator") in action_at:
-            twin[item.get("id")] = action_at[item.get("locator")]
-            twin[action_at[item.get("locator")]] = item.get("id")
     chain: Dict[str, object] = {}
-    complete = bool(final)
     for field, kind, gap_text in _CHAIN:
         kept = _refs(root.get(field), kind, by_id, problems, "根因链", twin)
         chain[field] = (kept[0] if kept else None) if field == "step_evidence_id" else kept
         if not kept:
             gaps.append(gap_text)
-            complete = False
+    step = chain["step_evidence_id"]
     historical_rules = [i for i in chain["rule_evidence_ids"]
                         if by_id[i].get("historical") is True]
     if chain["rule_evidence_ids"] and not historical_rules:
         gaps.append("规则证据不是事发版本的内容，不能用来定位根因"
                     + ("（只有当前文件指纹，拿不到事发版本的规则内容）" if fp.get("tier") == 3 else ""))
-        complete = False
 
-    # 3. 根因类别与“缺少约束”的额外要求
+    # 3. 根因类别、“缺少约束”的额外要求、模型列出的缺失项
     category = resp.get("cause_category") if resp.get("cause_category") in CAUSE_CATEGORIES else None
     if category is None:
         gaps.append("根因类别缺失，或不在四类之内（规则本身错误 / 规则冲突或歧义 / 缺少必要约束 / 规则正确但没有执行）")
-        complete = False
     explanation = root.get("explanation") if isinstance(root.get("explanation"), str) else ""
     model_missing = _strings(root.get("missing_evidence"))
-    # 认定“缺少约束”时，允许在 missing_evidence 里用步骤编号记下“本应覆盖该约束的步骤”——
-    # 那是对缺失约束的记录，不是缺环。其余的缺失项说明链条并不完整：模型报了已定位也按部分定位算。
-    step_now = chain["step_evidence_id"]
-    blocking_missing = [x for x in model_missing
-                        if not (resp.get("cause_category") == "missing_constraint"
-                                and step_now and step_now in x)]
-    if blocking_missing:
-        gaps.append("模型报了已定位，但同时又列出缺失的证据；按部分定位处理，缺失项见下：")
-        complete = False
-    if category == "missing_constraint" and complete:
-        step = chain["step_evidence_id"]
-        if not (step in explanation or any(step in x for x in model_missing)):
-            gaps.append(f"认定缺少约束，但没有用证据编号写明本应覆盖该约束的步骤（应引用 {step}）")
-            complete = False
+    # 认定“缺少约束”时，允许在 missing_evidence 里用步骤编号记下“本应覆盖该约束的步骤”——那是对缺失
+    # 约束的记录，不是缺环：并入因果说明，不留在补证清单里。
+    step_notes = [x for x in model_missing
+                  if category == "missing_constraint" and step and step in x]
+    blocking_missing = [x for x in model_missing if x not in step_notes]
+    if step_notes:
+        explanation = (explanation + "\n" if explanation else "") + "\n".join(step_notes)
+    if category == "missing_constraint" and step and step not in explanation:
+        gaps.append(f"认定缺少约束，但没有用证据编号写明本应覆盖该约束的步骤（应引用 {step}）")
+    model = root.get("status") if root.get("status") in STATUSES else None
+    notes: List[str] = []
+    if blocking_missing and model == "located":
+        # 列出了缺失项就说明链条不完整：模型报了已定位也按部分定位，并说明是降过级的。
+        # 模型如实报低档时只留它列出的缺项，不多加一句。
+        notes.append("模型报了已定位，但同时又列出缺失的证据；按部分定位处理。它列出的缺失项：")
 
-    # 4. 状态：代码按链条完整度封顶，再与模型给出的状态取低者
-    if not final or not (chain["action_evidence_ids"] or chain["step_evidence_id"]
-                         or chain["rule_evidence_ids"]):
+    # 4. 时间线：先核对编号再定状态——时间线里的无效引用同样要让状态降级
+    timeline = [i for i in _refs(resp.get("timeline_evidence_ids"), None, by_id, problems, "时间线")
+                if by_id[i].get("kind") != "skill_rule"]
+
+    # 5. 状态：代码按链条完整度封顶，再与模型给出的状态取低者
+    complete = (bool(final) and all(chain[field] for field, _, _ in _CHAIN)
+                and bool(historical_rules) and not gaps and not blocking_missing)
+    if not final or not (chain["action_evidence_ids"] or step or chain["rule_evidence_ids"]):
         code = "unresolved"           # 只能确认用户裁决（和错误产出或行为）
     else:
         code = "located" if complete and not problems else "partial"
-    model = root.get("status") if root.get("status") in STATUSES else None
     cap = _STATUS_RANK[model] if model else _STATUS_RANK["partial"]     # 模型没报状态不等于已定位
-    status = min(_STATUS_RANK[code], cap)
-    status = next(name for name, rank in _STATUS_RANK.items() if rank == status)
+    status = next(name for name, rank in _STATUS_RANK.items()
+                  if rank == min(_STATUS_RANK[code], cap))
 
-    # 5. 时间线：调查经过必须覆盖根因链上的事件（生成动作、执行步骤、错误产出）和全部用户裁决
-    #    （含被取代的）。模型漏掉的由代码补上；代码按时间排序，没有时间戳的（快照文档）排在后面。
-    timeline = [i for i in _refs(resp.get("timeline_evidence_ids"), None, by_id, problems, "时间线")
-                if by_id[i].get("kind") != "skill_rule"]
+    # 6. 时间线补全与排序：调查经过必须覆盖根因链上的事件和全部用户裁决（含被取代的）。
+    #    规则不是事件，不进时间线；没有时间戳的（快照文档）排在后面。
     chain_events = (final + [p["evidence_id"] for p in superseded]
                     + chain["output_evidence_ids"] + chain["action_evidence_ids"]
-                    + ([chain["step_evidence_id"]] if chain["step_evidence_id"] else []))
+                    + ([step] if step else []))
     for i in chain_events:
         if i not in timeline:
             timeline.append(i)
@@ -455,7 +467,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
                   else (1, position.get(i, 0), i))
 
     missing: List[str] = []
-    for text in model_missing + problems + gaps:
+    for text in notes + blocking_missing + problems + gaps:
         if text not in missing:
             missing.append(text)
     return {
@@ -469,7 +481,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
             "status": status,
             "output_evidence_ids": chain["output_evidence_ids"],
             "action_evidence_ids": chain["action_evidence_ids"],
-            "step_evidence_id": chain["step_evidence_id"],
+            "step_evidence_id": step,
             "rule_evidence_ids": chain["rule_evidence_ids"],
             "explanation": explanation,
             "missing_evidence": missing,

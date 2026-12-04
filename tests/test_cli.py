@@ -246,6 +246,7 @@ def test_distill_writes_report_case_and_index_then_idempotent(tmp_path, capsys):
     assert sorted(p.name for p in case_dir.iterdir()) == ["case.json", "report.md"]
     case = _json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
     assert case["root_cause"]["status"] == "located"
+    assert case["target_skill"] == "test-skill" and case["skills"] == ["test-skill"]
     assert "可进入 P2 1 案" in out and "问题总目录 →" in out
     assert not (data / "notices").exists()                     # 不是严重档：不生成通知
 
@@ -436,6 +437,33 @@ def test_distill_verifies_model_anchors_against_the_snapshot(tmp_path, capsys):
     assert "核对不上（已丢弃）：.pev/r1/module/output/M1/m.md:99、M9/fake.md:1、不是字典的锚点" in report
 
 
+def test_session_that_ran_another_skill_is_not_labelled_with_the_card_skill_version(tmp_path, capsys):
+    # 会话里只调用了别的 skill：不能拿对象卡 skill 的版本指纹给它标版本（真实数据里 PRD 会话被标成了
+    # module-design 的 git commit）；它的案卷即使证据链齐全，也不进入对象卡 skill 的 P2
+    other = _rich_session("s1")
+    other[1] = {"type": "user", "timestamp": "2026-11-28T10:55:00.000Z", "cwd": WD, "isMeta": True,
+                "uuid": "inj-s1", "message": {"role": "user", "content": [{"type": "text", "text":
+                    INJECTION.replace("test-skill", "other-skill").replace("# Test Skill", "# Other Skill")}]}}
+    rc, out, data = _run(tmp_path, FakeModel(), capsys=capsys, sessions={"s1": other})
+    assert rc == 0 and "立案 1 案" in out
+    (case_dir,) = (data / "cases" / "proj-a").iterdir()
+    case = _json.loads((case_dir / "case.json").read_text(encoding="utf-8"))
+    assert case["skills"] == ["other-skill"] and case["target_skill"] == "test-skill"
+    assert case["skill_version"]["tier"] is None and "other-skill" in case["skill_version"]["note"]
+    assert case["root_cause"]["status"] == "located" and "可进入 P2 0 案" in out
+    assert "未标定" in (case_dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_group_rules_and_fingerprint_come_from_the_same_session():
+    # 事发会话没有规则、改用组内别的会话的规则时，版本指纹也必须是那个会话的，不能两个会话各取一半
+    from collector.cli import _group_rules
+    seed_fp, other_fp = {"tier": 3, "value": "seed"}, {"tier": 2, "value": "other"}
+    group = {"session_ids": ["a", "b"]}
+    assert _group_rules(group, {"a": ["R"], "b": ["S"]}, {"a": seed_fp, "b": other_fp}) == (["R"], seed_fp)
+    assert _group_rules(group, {"a": [], "b": ["S"]}, {"a": seed_fp, "b": other_fp}) == (["S"], other_fp)
+    assert _group_rules(group, {}, {"a": seed_fp}) == ([], seed_fp)
+
+
 def test_distill_without_llm_config_fails(tmp_path, capsys):
     targets, data = tmp_path / "t", tmp_path / "d"
     write_card(targets, workdirs=[WD])
@@ -443,3 +471,39 @@ def test_distill_without_llm_config_fails(tmp_path, capsys):
     rc = main(["distill", "--skill", "test-skill", "--targets-dir", str(targets),
                "--data-dir", str(data), "--config", str(tmp_path / "config.yaml")])
     assert rc == 1 and "DEEPSEEK_API_KEY" in capsys.readouterr().err
+
+
+def _git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                   check=True, capture_output=True)
+
+
+def test_rules_read_for_a_session_that_never_ran_the_skill_are_not_the_incident_version(tmp_path):
+    # 审计、质询会话没有运行对象卡 skill：按版本指纹替它读到的规则是“事后”的（提交在该会话之前，
+    # 但不一定是产出错误文档时生效的版本）。真实数据里质询会话的案卷会读到 11-30 的提交，
+    # 而错误文档是 11-28 的版本产出的。这种规则不能被当成事发版本把根因标成已定位
+    from collector.card import Card
+    from collector.cli import _session_rules
+    repo = tmp_path / "skills-repo" / "test-skill"
+    repo.mkdir(parents=True)
+    (repo / "SKILL.md").write_text("# Test Skill\n\n事后提交里的规则\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "commit", "-q", "-m", "c1"], check=True, capture_output=True,
+                   env={"GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z",                 # 提交时间固定，不依赖运行测试的日期
+                        "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z", "PATH": "/usr/bin:/bin"})
+    card = Card(skill="test-skill", install=repo)
+    start = {"kind": "session.start", "payload": {"first_ts": "2026-12-01T00:00:00Z"}}
+
+    fp, rules = _session_rules(card, [start])
+    assert fp["tier"] == 2 and [r["path"] for r in rules] == ["SKILL.md"]     # 安装目录本身是仓库根
+    assert rules[0]["historical"] is False
+    assert "没有运行对象卡 skill" in rules[0]["note"]
+
+    # 会话自己运行过对象卡 skill：注入全文就是事发时实际生效的规则
+    invoke = {"kind": "skill.invoke", "payload": {
+        "skill": "test-skill", "line_no": 3,
+        "text": "Base directory for this skill: /x/test-skill\n\n# Test Skill\n\n当时规则"}}
+    fp, rules = _session_rules(card, [start, invoke])
+    assert rules[0]["historical"] is True and "note" not in rules[0]

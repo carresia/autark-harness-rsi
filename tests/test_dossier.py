@@ -42,10 +42,12 @@ def _partial_response():
     return _located(root_cause={"step_evidence_id": "E-ghost"})
 
 
-def _build(tmp_path, investigation=None, case_id="case-001", project="proj-a", catalog=None):
+def _build(tmp_path, investigation=None, case_id="case-001", project="proj-a", catalog=None,
+           target_skill=None):
     catalog = _case_catalog() if catalog is None else catalog
     inv = investigation or _investigation(catalog)
-    out = build_case(case_id, project, inv, catalog, FP_GIT, SELECTION, tmp_path / "cases")
+    out = build_case(case_id, project, inv, catalog, FP_GIT, SELECTION, tmp_path / "cases",
+                     target_skill=target_skill)
     return out, json.loads((out / "case.json").read_text(encoding="utf-8")), \
         (out / "report.md").read_text(encoding="utf-8")
 
@@ -184,6 +186,15 @@ def test_p2_entry_returns_only_located_with_verifiable_chain(tmp_path):
     path.write_text(original, encoding="utf-8")                 # 补齐证据并复核后才恢复
     assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
 
+    # 规则证据不是事发版本的（手工把 historical 改成 false、状态仍写着 located）：不放行
+    tampered = json.loads(original)
+    for e in tampered["evidence"]:
+        if e["kind"] == "skill_rule":
+            e["historical"] = False
+    path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    assert p2_eligible_cases(root) == []
+    path.write_text(original, encoding="utf-8")
+
     # 上一次运行留下的旧案卷目录（已经不在总目录里）：case.json 还写着 located 也不放行
     stale = json.loads(original)
     stale["case_id"] = "c-stale"
@@ -301,3 +312,55 @@ def test_report_shows_cited_evidence_in_full_and_the_rest_compactly(tmp_path):
     assert cited.count("E-noise") == 30 and len(cited) < 14_000
     stored = {e["id"]: e["text"] for e in case["evidence"]}
     assert stored["E-noise0"] == "Bash " + "z" * 3_000
+
+
+def test_report_keeps_action_text_when_an_assistant_text_shares_the_line(tmp_path):
+    # 同一行归档里既有助手文本（skill 步骤，文本块在前）又有工具调用（生成动作）：两者正文并不相同。
+    # 报告里的生成动作要给出实际执行的命令，不能写成“正文与某条文本相同”
+    text_first = [_case_catalog()[0], {
+        "id": "E-text30", "kind": "skill_step", "source": "归档会话", "locator": f"{S}#L30",
+        "text": "我正在生成正式交付物", "session_id": S, "line_no": 30,
+        "ts": "2026-11-29T09:29:00Z"}] + _case_catalog()[1:]
+    inv = validate_investigation(_located(timeline_evidence_ids=["E-later", "E-text30"]),
+                                 text_first, FP_GIT)
+    inv["severity"], inv["session_ids"] = "normal", [S]
+    _, _, report = _build(tmp_path, investigation=inv, catalog=text_first)
+    cited = report[report.index("## 证据"):report.index("### 选材记录")]
+    assert "我正在生成正式交付物" in cited                 # 同一行的助手文本也在报告里
+    assert "Bash python3 -I /tmp/render.py" in cited
+    assert "正文与 `E-text30` 相同" not in cited
+
+
+def test_located_missing_constraint_case_is_p2_eligible_and_shows_the_step_note(tmp_path):
+    # 认定“缺少约束”的已定位案卷：步骤记录在报告里看得到，补证清单为空，P2 入口放行——
+    # 四处口径一致（此前调查结果允许它 located，P2 入口却因为它带补证条目而拒收）
+    catalog = _case_catalog()
+    inv = _investigation(catalog, _located(
+        cause_category="missing_constraint",
+        root_cause={"explanation": "", "missing_evidence": ["步骤 E-step 本应覆盖该约束"]}))
+    out, case, report = _build(tmp_path, investigation=inv, catalog=catalog)
+    assert case["root_cause"]["status"] == "located" and case["root_cause"]["missing_evidence"] == []
+    assert "步骤 E-step 本应覆盖该约束" in report and "补证清单" not in report
+    write_case_index([case], tmp_path / "cases")
+    assert [c["case_id"] for c in p2_eligible_cases(tmp_path / "cases")] == ["case-001"]
+
+
+def test_case_involving_another_skill_is_marked_and_not_released_to_p2(tmp_path):
+    # 对象卡是 test-skill。案卷里有会话调用了别的 skill：报告和总目录要标出来，P2 入口不放行——
+    # P2 只进化对象卡上的 skill，别的 skill 的问题不能混进它的补丁池
+    catalog = _case_catalog() + [
+        {"id": "E-inv-other", "kind": "skill_step", "source": "归档会话", "locator": f"{B}#L3",
+         "text": "调用 skill：product-manager", "session_id": B, "line_no": 3,
+         "ts": "2026-12-01T01:00:00Z", "signal": "skill.invoke", "skill": "product-manager"}]
+    out, case, report = _build(tmp_path, catalog=catalog, target_skill="test-skill")
+    assert case["target_skill"] == "test-skill" and case["skills"] == ["product-manager"]
+    index_path = write_case_index([case], tmp_path / "cases")
+    assert "涉及其他 skill（不进入 P2）：product-manager" in index_path.read_text(encoding="utf-8")
+    assert "可进入 P2 的 0 案" in index_path.read_text(encoding="utf-8")
+    assert p2_eligible_cases(tmp_path / "cases") == []
+    assert "product-manager" in report and "不进入 P2" in report
+    # 只调用了对象卡 skill 的案卷照常放行
+    _, own, _ = _build(tmp_path, case_id="case-own", catalog=_case_catalog(), target_skill="test-skill")
+    assert own["skills"] == []                       # 这个目录里没有记录 skill 调用
+    write_case_index([own], tmp_path / "cases")
+    assert [c["case_id"] for c in p2_eligible_cases(tmp_path / "cases")] == ["case-own"]

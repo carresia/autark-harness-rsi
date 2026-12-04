@@ -10,7 +10,10 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
-_SID_LINE_RE = re.compile(r"^(?P<sid>[^#]+)#L(?P<line>\d+)$")
+from collector.evidence import is_behavior_candidate
+
+# 归档行定位：<会话编号>#L<行号>；同一行里第二个起的现象/调用带 t1、a1 这类后缀
+_SID_LINE_RE = re.compile(r"^(?P<sid>[^#]+)#L(?P<line>\d+)(?:[at]\d+)?$")
 STATUS_LABEL = {"located": "已定位", "partial": "部分定位", "unresolved": "未定位"}
 _INDEX_LINK_RE = re.compile(r"\]\(([^/\\)]+/[^/\\)]+)/report\.md\)")   # 总目录里的链接：(项目/案卷号)/report.md
 _STATUS_ORDER = ("located", "partial", "unresolved")
@@ -116,18 +119,40 @@ def _cited_ids(case: dict) -> set:
     return ids
 
 
+def _version_line(version: dict) -> str:
+    if version.get("tier") is None:
+        return f"- 当时 skill 版本：未标定（{version.get('note')}）"
+    return f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）"
+
+
+def other_skills(case: dict) -> List[str]:
+    """本案涉及的、不是对象卡 skill 的那些 skill（按名称排序）。"""
+    return sorted({s for s in case.get("skills") or [] if s and s != case.get("target_skill")})
+
+
+def _skills_line(case: dict) -> str:
+    skills = sorted({s for s in case.get("skills") or [] if s})
+    if not skills:
+        return ""
+    others = other_skills(case)
+    if not others:
+        return f"- 涉及的 skill：{'、'.join(skills)}"
+    return (f"- 涉及的 skill：{'、'.join(skills)}。其中 {'、'.join(others)} 不是对象卡 skill"
+            f"（{case.get('target_skill')}）的问题，本案不进入 P2")
+
+
 def _render_report(case: dict, catalog: List[dict]) -> str:
     by_id = _by_id(catalog)
     root = case["root_cause"]
     status = root.get("status")
     version = case["skill_version"]
-    lines = [f"# {case['title'] or '（无标题）'}", "",
-             f"- 案卷：`{case['case_id']}`　项目：`{case['project']}`",
-             f"- 根因状态：**{STATUS_LABEL.get(status, status)}**（`{status}`，{_STATUS_HINT.get(status, '')}）",
-             f"- 严重度：{_SEVERITY_LABEL.get(case['severity'], case['severity'])}",
-             f"- 根因类别：{_CAUSE_LABEL.get(case['cause_category'], '（未判定）')}",
-             f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）",
-             ""]
+    header = [f"- 案卷：`{case['case_id']}`　项目：`{case['project']}`",
+              f"- 根因状态：**{STATUS_LABEL.get(status, status)}**（`{status}`，{_STATUS_HINT.get(status, '')}）",
+              f"- 严重度：{_SEVERITY_LABEL.get(case['severity'], case['severity'])}",
+              f"- 根因类别：{_CAUSE_LABEL.get(case['cause_category'], '（未判定）')}",
+              _version_line(version)]
+    header += [line for line in (_skills_line(case),) if line]
+    lines = [f"# {case['title'] or '（无标题）'}", ""] + header + [""]
 
     lines += ["## 问题是什么", ""]
     lines += _quote(case["problem"]) if case["problem"] else ["（模型没有给出问题描述）"]
@@ -161,8 +186,7 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
         lines += _quote(_clip(item.get("text"), _TIMELINE_EXCERPT), "   ")
     lines.append("")
 
-    lines += ["## 根因定位", "",
-              f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）"]
+    lines += ["## 根因定位", "", _version_line(version)]
     for src in version.get("rule_sources") or []:
         lines.append(f"- 当时规则内容来源：{src.get('source')}　`{src.get('locator')}`"
                      + ("" if src.get("historical") else "（不是事发版本的内容）"))
@@ -193,10 +217,12 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
     # 证据段：调查结果引用到的证据给正文（规则、裁决、错误产出给得更长），没引用到的只列编号、出处
     # 和开头一小段。一次回合里几十个工具调用都是候选，全展开会让报告没法读；全文都在 case.json 里。
     lines += ["## 证据", ""]
-    cited, shown = _cited_ids(case), {}
+    # “正文相同”只存在于行为候选和它同一行的生成动作之间；同一行的助手文本不是重复项
+    cited, candidates = _cited_ids(case), {}
     for item in catalog or []:
         kind = _KIND_LABEL.get(item.get("kind"), item.get("kind"))
-        basis = f"　依据：{item.get('basis')}" if item.get("basis") else ""
+        detail = item.get("basis") or item.get("note")        # 证据的依据；规则文档则是它的版本说明
+        basis = f"　依据：{detail}" if detail else ""
         note = "" if item.get("id") in cited else "　（本案调查结果没有引用，只列开头）"
         lines.append(f"- **{item.get('id')}**　{kind}　来源：{item.get('source')}　"
                      f"定位：`{item.get('locator')}`{basis}{note}")
@@ -204,11 +230,12 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
         locator = item.get("locator")
         if item.get("id") not in cited:
             lines.append("  " + _clip(text, _COMPACT_EXCERPT))
-        elif kind == "生成动作" and locator in shown:
-            lines.append(f"  （正文与 `{shown[locator]}` 相同）")
+        elif kind == "生成动作" and locator in candidates:
+            lines.append(f"  （正文与 `{candidates[locator]}` 相同）")
         else:
             lines += _quote(_clip(text, _CITED_TEXT_CAP.get(item.get("kind"), _EVIDENCE_EXCERPT)), "  ")
-            shown[locator] = item.get("id")
+            if is_behavior_candidate(item):
+                candidates[locator] = item.get("id")
     if case.get("selection"):
         lines += ["", "### 选材记录", ""]
         for record in case["selection"]:
@@ -224,11 +251,13 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
 
 
 def build_case(case_id: str, project: str, investigation: dict, catalog: List[dict], fingerprint: dict,
-               selection_records: List[dict], out_root: Path) -> Path:
+               selection_records: List[dict], out_root: Path,
+               target_skill: Optional[str] = None) -> Path:
     """由同一份调查结果写出 <out_root>/<project>/<case_id>/{report.md, case.json}，返回案卷目录。
 
     investigation 是 investigate_group 的结果；catalog 是 build_evidence_catalog 的结果；
     selection_records 是组内每条纠偏的选材记录（含行为记录截断说明）。
+    target_skill 是对象卡上的 skill：本案涉及的会话还调用过别的 skill 时，案卷会标出来，并且不进入 P2。
     证据里的工具入参全文（input）不重复落盘，需要时按定位回归档取。
     """
     catalog = catalog or []
@@ -246,6 +275,10 @@ def build_case(case_id: str, project: str, investigation: dict, catalog: List[di
         "problem": investigation.get("problem") or "",
         "severity": investigation.get("severity") or "normal",
         "cause_category": investigation.get("cause_category"),
+        "target_skill": target_skill,
+        # 本案入案会话里调用过的 skill（来自证据目录里的 skill 调用记录），按名称排序
+        "skills": sorted({item.get("skill") for item in catalog
+                          if item.get("signal") == "skill.invoke" and item.get("skill")}),
         "skill_version": {
             "tier": fp.get("tier"), "value": fp.get("value"), "note": fp.get("note"),
             "rule_sources": [{"source": r.get("source"), "locator": r.get("locator"),
@@ -295,9 +328,11 @@ def write_case_index(cases: List[dict], out_root: Path) -> Path:
         status = (case.get("root_cause") or {}).get("status")
         if status in counts:
             counts[status] += 1
+    eligible = sum(1 for case in cases if _chain_intact(case))
     lines = ["# 问题总目录", "",
              f"共 {len(cases)} 案：已定位 {counts['located']}、部分定位 {counts['partial']}、"
-             f"未定位 {counts['unresolved']}。只有已定位的案卷允许进入 P2。"]
+             f"未定位 {counts['unresolved']}。其中可进入 P2 的 {eligible} 案——只有已定位、证据链每一环"
+             f"都能在本案证据里核对、并且只涉及对象卡 skill 的案卷才放行。"]
     for project in sorted({str(case.get("project")) for case in cases}):
         lines += ["", f"## {project}"]
         for status in _STATUS_ORDER:
@@ -313,15 +348,22 @@ def write_case_index(cases: List[dict], out_root: Path) -> Path:
                     f"- [{case.get('title') or '（无标题）'}]({project}/{case.get('case_id')}/report.md)"
                     f"　`{case.get('case_id')}`　{_SEVERITY_LABEL.get(case.get('severity'), case.get('severity'))}"
                     f"　{_CAUSE_LABEL.get(case.get('cause_category'), '（未判定）')}"
-                    + (f"　最终裁决：{verdicts}" if verdicts else ""))
+                    + (f"　最终裁决：{verdicts}" if verdicts else "")
+                    + (f"　涉及其他 skill（不进入 P2）：{'、'.join(other_skills(case))}"
+                       if other_skills(case) else ""))
     path = out_root / "index.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
 def _chain_intact(case: dict) -> bool:
-    """located 之外，还要求每一环的引用都在本案证据里、种类相符，规则是事发版本的，且没有待补项。"""
+    """located 之外，还要求每一环的引用都在本案证据里、种类相符，规则是事发版本的，且没有待补项。
+
+    案卷涉及的会话还调用过对象卡 skill 以外的 skill 时不放行：P2 只进化对象卡上的 skill。
+    """
     by_id = {item.get("id"): item for item in case.get("evidence") or [] if isinstance(item, dict)}
+    if other_skills(case):
+        return False
 
     def refs(raw, kind):
         ids = raw if isinstance(raw, list) else ([] if raw is None else [raw])

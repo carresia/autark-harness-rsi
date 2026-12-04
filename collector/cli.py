@@ -10,6 +10,8 @@ from collector.archive import ArchiveError, WorkdirStats, archive_workdir
 from collector.artifacts import SnapshotError, snapshot_artifacts
 from collector.card import CardError, load_card
 from collector.evidence import read_snapshot_lines
+from collector.fingerprint import resolve_fingerprint
+from collector.rules import load_historical_rules
 from collector.scope import discover_workdirs, since_cutoff, sessions_in_scope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -109,6 +111,35 @@ def _attach_anchors(packet: dict, proposal: dict, artifacts_root: Path) -> None:
         packet["evidence"]["anchors_dropped"] = dropped
 
 
+def _session_rules(card, events: List[dict]) -> tuple:
+    """一个会话的（版本指纹, 规则文档）。
+
+    - 会话运行过对象卡 skill：按它的注入全文（或注入里的发布标记）定版本、取规则。
+    - 会话只调用了别的 skill：不拿对象卡 skill 的版本指纹给它标版本；规则取那些 skill 的注入全文。
+    - 会话没有调用任何 skill（审计、质询会话）：按对象卡 skill 的版本指纹读规则，但这时的提交只保证
+      早于该会话，不保证是产出错误文档时生效的版本。这样的规则标成“不是事发版本”：可以进证据目录
+      供人核对，不能凭它把根因标成已定位（定位到事发版本要靠并入真正运行过 skill 的事发会话）。
+    """
+    invokes = [e for e in events if e["kind"] == "skill.invoke"]
+    start = next((e for e in events if e["kind"] == "session.start"), None)
+    first_ts = start["payload"].get("first_ts") if start else None
+    own = [e for e in invokes if e["payload"].get("skill") == card.skill]
+    if invokes and not own:
+        fingerprint = {
+            "tier": None, "value": None,
+            "note": "会话调用的是 " + "、".join(sorted({str(e["payload"].get("skill")) for e in invokes}))
+                    + f"，没有调用对象卡 skill（{card.skill}）"}
+    else:
+        fingerprint = resolve_fingerprint(card.install, [e["payload"]["text"] for e in own], first_ts)
+    rules = load_historical_rules(card.install, invokes, fingerprint)
+    if not invokes:
+        rules = [dict(r, historical=False,
+                      note="会话没有运行对象卡 skill；这是事后按版本标记读到的规则，"
+                           "不能确认是产出错误文档时生效的版本")
+                 for r in rules]
+    return fingerprint, rules
+
+
 def _selection_record(packet: dict) -> dict:
     record = {"hash": packet["hash"], "session_id": packet["session_id"], "line_no": packet["line_no"],
               "behavior_note": packet.get("behavior_note")}
@@ -116,12 +147,16 @@ def _selection_record(packet: dict) -> dict:
     return record
 
 
-def _group_rules(group: dict, rules_of: dict) -> list:
-    """事发（种子）会话解析出的规则优先；事发会话拿不到规则时，才用组内其他会话的规则。"""
-    for sid in group.get("session_ids") or []:
+def _group_rules(group: dict, rules_of: dict, fingerprints: dict) -> tuple:
+    """事发（种子）会话解析出的规则优先；事发会话拿不到规则时，才用组内其他会话的规则。
+
+    返回 (规则, 版本指纹)：两者必须出自同一个会话——规则用了别的会话的，版本指纹也得是那个会话的。
+    """
+    sessions = group.get("session_ids") or []
+    for sid in sessions:
         if rules_of.get(sid):
-            return rules_of[sid]
-    return []
+            return rules_of[sid], fingerprints.get(sid) or {}
+    return [], (fingerprints.get(sessions[0]) if sessions else None) or {}
 
 
 def _distill(args) -> int:
@@ -129,9 +164,8 @@ def _distill(args) -> int:
     from collector.dossier import STATUS_LABEL, build_case, p2_eligible_cases, write_case_index, write_severe_notices
     from collector.evidence import build_evidence_catalog, build_packet_evidence
     from collector.extract import parse_session_file
-    from collector.fingerprint import resolve_fingerprint
     from collector.investigate import group_same_problem, investigate_group
-    from collector.rules import declared_artifact_root, load_historical_rules
+    from collector.rules import declared_artifact_root
     from collector.llm import (AnalysisCache, DeepSeekClient, LLMError,
                                UsageTracker, load_llm_config)
     from collector.snapshots import iter_decisions
@@ -187,12 +221,7 @@ def _distill(args) -> int:
     fingerprints, rules_of, packets = {}, {}, []
     for sid, f in sorted(session_files.items()):
         events = events_of[sid]
-        invokes = [e for e in events if e["kind"] == "skill.invoke"]
-        start = next((e for e in events if e["kind"] == "session.start"), None)
-        fingerprints[sid] = resolve_fingerprint(
-            card.install, [e["payload"]["text"] for e in invokes],
-            start["payload"].get("first_ts") if start else None)
-        rules_of[sid] = load_historical_rules(card.install, invokes, fingerprints[sid])
+        fingerprints[sid], rules_of[sid] = _session_rules(card, events)
         packets.extend(collect_packets(
             events, f, artifacts_root=artifacts_root, project=project_of[sid],
             select_client=client, select_cache=select_cache,
@@ -220,14 +249,14 @@ def _distill(args) -> int:
     for group in groups:
         seed = packet_of[group["seed_hash"]]
         sid = seed["session_id"]
-        catalog = build_evidence_catalog(group, packets, all_events,
-                                         _group_rules(group, rules_of), artifacts_root)
-        investigation = investigate_group(group, catalog, fingerprints[sid], client, cache,
+        rules, fingerprint = _group_rules(group, rules_of, fingerprints)
+        catalog = build_evidence_catalog(group, packets, all_events, rules, artifacts_root)
+        investigation = investigate_group(group, catalog, fingerprint, client, cache,
                                           usage, config.daily_token_limit, stats)
         case_id = f"{sid[:8]}-{group['seed_hash'][:6]}"
-        out = build_case(case_id, project_of[sid], investigation, catalog, fingerprints[sid],
+        out = build_case(case_id, project_of[sid], investigation, catalog, fingerprint,
                          [_selection_record(packet_of[h]) for h in group["proposal_hashes"]],
-                         data_dir / "cases")
+                         data_dir / "cases", target_skill=card.skill)
         cases.append(json.loads((out / "case.json").read_text(encoding="utf-8")))
         status = investigation["root_cause"]["status"]
         print(f"立案 {case_id} → {out}（{STATUS_LABEL[status]}，"
@@ -243,6 +272,7 @@ def _distill(args) -> int:
     print(f"纠偏包 {len(packets)} 个，LLM 调用 {calls} 次"
           f"（选材 {stats['select_calls']} 次，分析 {stats['analysis_calls']} 次，"
           f"并案 {stats['merge_calls']} 次，根因调查 {stats['investigation_calls']} 次；"
+          f"另有 {stats.get('merge_skipped', 0)} 对候选没有共有的定位产出、未问模型；"
           f"缓存命中：选材 {stats['select_cache_hits']} 次，分析 {stats['analysis_cache_hits']} 次，"
           f"并案 {stats['merge_cache_hits']} 次，根因调查 {stats['investigation_cache_hits']} 次；"
           f"当日已用 {usage.tokens_today()}/{config.daily_token_limit} token）")
