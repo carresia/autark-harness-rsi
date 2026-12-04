@@ -73,33 +73,51 @@ def _chat_json(prefix: str, prompt: str, client, cache, usage, token_limit: int,
     return resp
 
 
-def _merge_view(items: List[dict]) -> str:
-    """并案提示词里的证据目录：编号、类型、定位、正文节选。
+_CONTENT_EXCERPT = 2_000                 # 调查视图里 Write 入参 content 的节选长度
 
-    按类型排优先级（裁决、错误产出在前），总量超过上限时略去排在后面的。
-    同一行的“生成动作”和“错误行为候选”正文相同，只列一次。
+
+def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool = False) -> str:
+    """提示词里的证据目录：每条一行“[编号] 类型 定位”，下面是正文节选。
+
+    merge=True（并案用）：按类型排优先级（裁决、错误产出在前），只留能支持并案的种类，
+    总量超上限时略去排在后面的；同一行的“生成动作”和“错误行为候选”正文相同，只列一次。
+    merge=False（调查用）：保持目录顺序，所有种类都列；生成动作另带工具入参 content 节选。
     """
-    ordered = sorted(enumerate(items or []),
-                     key=lambda t: (_VIEW_ORDER.get(t[1].get("kind"), 99), t[0]))
-    lines, used, seen_locators = [], 0, set()
-    for _, item in ordered:
-        kind = item.get("kind")
-        locator = item.get("locator")
-        if kind not in MERGE_KINDS:
+    seq = enumerate(items or [])
+    if merge:
+        seq = sorted(seq, key=lambda t: (_VIEW_ORDER.get(t[1].get("kind"), 99), t[0]))
+    lines, used, shown = [], 0, {}
+    for _, item in seq:
+        kind, locator = item.get("kind"), item.get("locator")
+        if merge and kind not in MERGE_KINDS:
             continue
-        if kind == "generation_action" and locator in seen_locators:
+        repeated = locator in shown
+        if merge and kind == "generation_action" and repeated:
             continue
-        seen_locators.add(locator)
         text = (item.get("text") or "").strip()
-        cap = _VIEW_TEXT_CAP.get(kind, _VIEW_DEFAULT_CAP)
+        if not merge and kind == "generation_action" and repeated:
+            text = f"（正文与 {shown[locator]} 相同）"
+        shown.setdefault(locator, item.get("id"))
+        cap = caps.get(kind, _VIEW_DEFAULT_CAP)
         if len(text) > cap:
             text = text[:cap] + f"…（节选，全文 {len(text)} 字符）"
-        block = f"[{item.get('id')}] {kind} {locator}\n{text}\n"
-        if lines and used + len(block) > _VIEW_TOTAL_CAP:
+        extra = ""
+        if not merge and kind == "generation_action":
+            content = (item.get("input") or {}).get("content")
+            if isinstance(content, str) and content.strip():
+                extra = "工具入参 content 节选：" + (
+                    content if len(content) <= _CONTENT_EXCERPT
+                    else content[:_CONTENT_EXCERPT] + f"…（全文 {len(content)} 字符）") + "\n"
+        block = f"[{item.get('id')}] {kind} {locator}\n{text}\n{extra}"
+        if lines and used + len(block) > total_cap:
             continue
         lines.append(block)
         used += len(block)
     return "\n".join(lines) or "（无证据）"
+
+
+def _merge_view(items: List[dict]) -> str:
+    return _view(items, _VIEW_TEXT_CAP, _VIEW_TOTAL_CAP, merge=True)
 
 
 def _merge_prompt(view_a: str, view_b: str) -> str:
@@ -133,7 +151,7 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
     - 候选来自 candidate_edges（显式引用会话编号、共享产物阶段路径）和同一个会话，只负责召回。
     - 每一对候选都要模型确认并引用两侧的证据；确认过的成员可以继续带出下一跳候选，但下一跳单独确认。
       候选边之间不自动传递。
-    每组返回 seed_hash、proposal_hashes、session_ids、edges、merge_evidence_ids。
+    每组返回 seed_hash、proposal_hashes、session_ids、severities、edges、merge_evidence_ids。
     """
     info = {p.get("hash"): p for p in packets or []}
     order = sorted(proposals or [], key=lambda p: _order_key(p, info))
@@ -160,7 +178,8 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
         if seed["hash"] in owner:
             continue
         group = {"seed_hash": seed["hash"], "proposal_hashes": [seed["hash"]],
-                 "session_ids": [seed["session_id"]], "edges": [], "merge_evidence_ids": []}
+                 "session_ids": [seed["session_id"]], "severities": [seed.get("severity")],
+                 "edges": [], "merge_evidence_ids": []}
         groups.append(group)
         owner[seed["hash"]] = group
         todo = [seed]
@@ -182,6 +201,7 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
                     group["proposal_hashes"].append(h)
                     if cand["session_id"] not in group["session_ids"]:
                         group["session_ids"].append(cand["session_id"])
+                    group["severities"].append(cand.get("severity"))
                     group["edges"].append(edge)
                     for i in edge["evidence_ids"]:
                         if i not in group["merge_evidence_ids"]:
@@ -190,3 +210,222 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
                     todo.append(cand)
                     break
     return groups
+
+
+
+# ---------------------------------------------------------------------------
+# 根因调查
+# ---------------------------------------------------------------------------
+
+INVESTIGATION_PREFIX = "investigation"
+STATUSES = ("located", "partial", "unresolved")
+_STATUS_RANK = {"unresolved": 0, "partial": 1, "located": 2}
+_SEVERITY_ORDER = {"severe": 0, "high": 1, "normal": 2}
+CAUSE_CATEGORIES = ("wrong_rule", "conflicting_or_ambiguous_rule", "missing_constraint", "not_followed")
+# 根因链的四个环节：(root_cause 字段, 要求的证据种类, 缺这一环时补证清单里写什么)
+_CHAIN = (
+    ("output_evidence_ids", "error_output",
+     "缺少错误产出或错误行为的证据（产物没有定位到行，或快照里没有对应文件）"),
+    ("action_evidence_ids", "generation_action",
+     "缺少生成动作证据（质疑之前没有找到写文件或执行命令的记录）"),
+    ("step_evidence_id", "skill_step", "缺少 skill 执行步骤证据"),
+    ("rule_evidence_ids", "skill_rule", "缺少事发版本 skill 规则证据"),
+)
+_INVEST_TEXT_CAP = {"user_verdict": 4_000, "error_output": 3_000, "generation_action": 1_500,
+                    "skill_step": 2_000, "skill_rule": 40_000,
+                    "acceptance": 1_000, "positive_feedback": 1_000}
+_INVEST_TOTAL_CAP = 120_000
+
+INVESTIGATION_PROMPT = """你是"个人 skill 进化平台"的根因调查员。下面是一个问题的证据目录，每条证据有编号、类型、定位和正文。请沿“最终有效的用户裁决 → 错误产出或行为 → 生成动作 → skill 执行步骤 → 当时版本的具体规则或缺失的约束”逐环引用证据编号，写出根因调查结果。
+
+【规则】
+- 只引用下面给出的证据编号。不要自己写用户引文、文件路径或行号——要指出位置就引用对应的证据编号。
+- final_verdict_evidence_ids：最终仍然有效的用户裁决（类型 user_verdict）。被用户后来的裁决推翻的早期决定不要放进来。
+- superseded_verdicts：被推翻的裁决。每一项 {{"evidence_id": 被取代的裁决, "superseded_by": 取代它的裁决}}，两者都必须是 user_verdict，且取代者晚于被取代者。
+- cause_category 四选一：wrong_rule（规则本身错误）、conflicting_or_ambiguous_rule（规则冲突或歧义）、missing_constraint（缺少必要约束）、not_followed（规则正确但没有执行）。
+- root_cause.status：located（根因证据链每一环都有可核对引用，因果说明与证据一致）、partial（链条不完整）、unresolved（只能确认用户裁决和错误产出或行为）。拿不准就往低里报。
+- 认定 missing_constraint 时：必须引用检查过的规则（rule_evidence_ids）和执行步骤（step_evidence_id），并在 explanation 或 missing_evidence 里用证据编号写明本应覆盖该约束的步骤。
+- 没有证据的环节写进 missing_evidence，不要推测补齐。
+- 标着“质疑之前的生成动作（没有产物文档可定位）”的错误产出只是候选：它是不是错误行为由你判断，不是就不要引用。
+- 调整方向：用户明确要求以最终有效裁决原文为准，不用你改写；你只写 inferred_adjustments（模型推断出的调整建议）。
+
+【证据目录】
+{catalog}
+
+【输出】只输出一个 JSON 对象，不要任何其他文字：
+{{"title": "…", "problem": "…", "cause_category": "wrong_rule",
+ "final_verdict_evidence_ids": ["E-…"],
+ "superseded_verdicts": [{{"evidence_id": "E-…", "superseded_by": "E-…"}}],
+ "root_cause": {{"status": "located", "output_evidence_ids": ["E-…"], "action_evidence_ids": ["E-…"],
+                 "step_evidence_id": "E-…", "rule_evidence_ids": ["E-…"], "explanation": "…", "missing_evidence": ["…"]}},
+ "inferred_adjustments": ["…"],
+ "timeline_evidence_ids": ["E-…"]}}"""
+
+
+def render_investigation_prompt(catalog: List[dict]) -> str:
+    return INVESTIGATION_PROMPT.format(
+        catalog=_view(catalog, _INVEST_TEXT_CAP, _INVEST_TOTAL_CAP))
+
+
+def _time_key(item: dict):
+    return (str(item.get("ts") or ""), str(item.get("session_id") or ""), item.get("line_no") or 0)
+
+
+def _refs(raw, kind: Optional[str], by_id: Dict[str, dict], problems: List[str], label: str) -> List[str]:
+    """模型引用的证据编号 → 目录里真实存在、种类相符的编号；其余丢弃并记下原因。"""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raw = []
+    kept: List[str] = []
+    for i in raw:
+        item = by_id.get(i) if isinstance(i, str) else None
+        if item is not None and (kind is None or item.get("kind") == kind):
+            if i not in kept:
+                kept.append(i)
+        else:
+            shown = i if isinstance(i, str) else type(i).__name__
+            problems.append(f"{label}引用了无效证据编号 {shown}（目录里没有，或种类不符）")
+    return kept
+
+
+def _strings(raw) -> List[str]:
+    if isinstance(raw, str):
+        return [raw]
+    return [x for x in raw if isinstance(x, str) and x.strip()] if isinstance(raw, list) else []
+
+
+def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> dict:
+    """把模型的调查结果规范化成固定结构，并由代码限定 root_cause.status（FR-D7）。
+
+    模型负责判断根因和起草；代码负责：
+    - 核对每个证据编号（存在、种类相符），无效的丢弃并记进补证清单；
+    - 核对裁决取代关系（取代者必须晚于被取代者），被取代的裁决不进入最终有效裁决；
+    - 按时间戳和同会话行号排时间线；
+    - 检查根因链是否每一环都有可核对引用、规则是否事发版本、缺少约束是否有步骤和检查范围。
+    模型可以把状态往低里报，代码不会替它升级；代码发现缺环或引用错误时一律降级。
+    """
+    by_id = {item.get("id"): item for item in catalog or []}
+    resp = response if isinstance(response, dict) else {}
+    root = resp.get("root_cause") if isinstance(resp.get("root_cause"), dict) else {}
+    fp = fingerprint if isinstance(fingerprint, dict) else {}
+    problems: List[str] = []          # 引用错误
+    gaps: List[str] = []              # 缺环
+
+    # 1. 用户裁决与取代关系
+    final = _refs(resp.get("final_verdict_evidence_ids"), "user_verdict", by_id, problems, "最终裁决")
+    superseded, bad = [], []
+    for entry in resp.get("superseded_verdicts") or []:
+        pair = entry if isinstance(entry, dict) else {}
+        e, s = pair.get("evidence_id"), pair.get("superseded_by")
+        ok = (e in by_id and s in by_id and e != s
+              and by_id[e].get("kind") == "user_verdict" and by_id[s].get("kind") == "user_verdict"
+              and _time_key(by_id[e]) < _time_key(by_id[s]))
+        if ok:
+            if {"evidence_id": e, "superseded_by": s} not in superseded:
+                superseded.append({"evidence_id": e, "superseded_by": s})
+        else:
+            bad.append(entry)
+    if bad:
+        problems.append("裁决取代关系无效（编号不是用户裁决，或取代者不晚于被取代者）："
+                        + json.dumps(bad, ensure_ascii=False)[:300])
+    superseded_ids = {p["evidence_id"] for p in superseded}
+    final = [i for i in final if i not in superseded_ids]
+    for p in superseded:
+        if p["superseded_by"] not in final and p["superseded_by"] not in superseded_ids:
+            final.append(p["superseded_by"])
+
+    # 2. 根因链四环的引用
+    chain: Dict[str, object] = {}
+    complete = bool(final)
+    for field, kind, gap_text in _CHAIN:
+        kept = _refs(root.get(field), kind, by_id, problems, "根因链")
+        chain[field] = (kept[0] if kept else None) if field == "step_evidence_id" else kept
+        if not kept:
+            gaps.append(gap_text)
+            complete = False
+    historical_rules = [i for i in chain["rule_evidence_ids"]
+                        if by_id[i].get("historical") is True]
+    if chain["rule_evidence_ids"] and not historical_rules:
+        gaps.append("规则证据不是事发版本的内容，不能用来定位根因"
+                    + ("（只有当前文件指纹，拿不到事发版本的规则内容）" if fp.get("tier") == 3 else ""))
+        complete = False
+
+    # 3. 根因类别与“缺少约束”的额外要求
+    category = resp.get("cause_category") if resp.get("cause_category") in CAUSE_CATEGORIES else None
+    if category is None:
+        gaps.append("根因类别缺失，或不在四类之内（规则本身错误 / 规则冲突或歧义 / 缺少必要约束 / 规则正确但没有执行）")
+        complete = False
+    explanation = root.get("explanation") if isinstance(root.get("explanation"), str) else ""
+    model_missing = _strings(root.get("missing_evidence"))
+    if category == "missing_constraint" and complete:
+        step = chain["step_evidence_id"]
+        if not (step in explanation or any(step in x for x in model_missing)):
+            gaps.append(f"认定缺少约束，但没有用证据编号写明本应覆盖该约束的步骤（应引用 {step}）")
+            complete = False
+
+    # 4. 状态：代码按链条完整度封顶，再与模型给出的状态取低者
+    if not final or not (chain["action_evidence_ids"] or chain["step_evidence_id"]
+                         or chain["rule_evidence_ids"]):
+        code = "unresolved"           # 只能确认用户裁决（和错误产出或行为）
+    else:
+        code = "located" if complete and not problems else "partial"
+    model = root.get("status") if root.get("status") in STATUSES else None
+    cap = _STATUS_RANK[model] if model else _STATUS_RANK["partial"]     # 模型没报状态不等于已定位
+    status = min(_STATUS_RANK[code], cap)
+    status = next(name for name, rank in _STATUS_RANK.items() if rank == status)
+
+    # 5. 时间线：调查经过必须覆盖根因链上的事件（生成动作、执行步骤、错误产出）和全部用户裁决
+    #    （含被取代的）。模型漏掉的由代码补上；代码按时间排序，没有时间戳的（快照文档）排在后面。
+    timeline = _refs(resp.get("timeline_evidence_ids"), None, by_id, problems, "时间线")
+    chain_events = (final + [p["evidence_id"] for p in superseded]
+                    + chain["output_evidence_ids"] + chain["action_evidence_ids"]
+                    + ([chain["step_evidence_id"]] if chain["step_evidence_id"] else []))
+    for i in chain_events:
+        if i not in timeline:
+            timeline.append(i)
+    position = {item.get("id"): n for n, item in enumerate(catalog or [])}
+    timeline.sort(key=lambda i: (0, _time_key(by_id[i]), i) if by_id[i].get("ts")
+                  else (1, position.get(i, 0), i))
+
+    missing: List[str] = []
+    for text in model_missing + problems + gaps:
+        if text not in missing:
+            missing.append(text)
+    return {
+        "title": resp.get("title") if isinstance(resp.get("title"), str) else "",
+        "problem": resp.get("problem") if isinstance(resp.get("problem"), str) else "",
+        "cause_category": category,
+        "final_verdict_evidence_ids": final,
+        "superseded_verdicts": superseded,
+        "timeline_evidence_ids": timeline,
+        "root_cause": {
+            "status": status,
+            "output_evidence_ids": chain["output_evidence_ids"],
+            "action_evidence_ids": chain["action_evidence_ids"],
+            "step_evidence_id": chain["step_evidence_id"],
+            "rule_evidence_ids": chain["rule_evidence_ids"],
+            "explanation": explanation,
+            "missing_evidence": missing,
+        },
+        "inferred_adjustments": _strings(resp.get("inferred_adjustments")),
+        "status_sources": {"model": model, "code": code},
+    }
+
+
+def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, client, cache, usage,
+                      token_limit: int = 5_000_000, stats=None) -> dict:
+    """对一个问题的证据目录做一次根因调查并校验。结果另含组内最高 severity，供严重问题通知使用。
+
+    调用没发出去（超当日限额）或失败时，返回未定位的调查结果，补证清单里写明原因，不抛异常。
+    """
+    resp = _chat_json(INVESTIGATION_PREFIX, render_investigation_prompt(catalog), client, cache,
+                      usage, token_limit, stats, INVESTIGATION_PREFIX)
+    result = validate_investigation(resp, catalog, fingerprint)
+    known = [s for s in (group.get("severities") if isinstance(group, dict) else None) or []
+             if s in _SEVERITY_ORDER]
+    result["severity"] = min(known, key=_SEVERITY_ORDER.get, default="normal")
+    if resp is None:
+        result["root_cause"]["missing_evidence"].insert(
+            0, "根因调查没有执行（当日限额已满，或模型调用失败、回答不是 JSON）")
+    return result

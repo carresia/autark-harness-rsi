@@ -2,7 +2,9 @@
 import json
 import re
 
-from collector.investigate import group_same_problem
+import pytest
+
+from collector.investigate import group_same_problem, investigate_group, render_investigation_prompt, validate_investigation
 from collector.llm import AnalysisCache, UsageTracker
 
 A, B, C = "sess-aaaa", "sess-bbbb", "sess-cccc"
@@ -52,6 +54,7 @@ def _world(rows, links=()):
         outputs = row[3] if len(row) > 3 else (M1_53,)     # 默认与 M1:53 这处错误产出有关
         h = _h(sid, line)
         proposals.append({"hash": h, "session_id": sid, "line_no": line, "established": established,
+                          "severity": "severe" if line == 8 else "high",
                           "ts": "2026-11-29T09:00:00Z", "text": f"纠偏 {h}"})
         evidence[h] = [{"id": _v(h), "kind": "user_verdict", "source": "归档会话", "locator": h,
                         "text": f"纠偏 {h}"}] + [
@@ -101,6 +104,7 @@ def test_same_error_output_merges_unacknowledged_audit_material(tmp_path):
     assert [(e["a"], e["b"], e["evidence_ids"]) for e in g["edges"]] == [(A11, B8, [OUT_M1])]
     assert g["edges"][0]["reason"] == "同一行错误产出"
     assert g["merge_evidence_ids"] == [OUT_M1]
+    assert g["severities"] == ["high", "severe"]         # 组内最高严重度供通知使用
 
 
 def test_unacknowledged_material_alone_never_opens_a_case(tmp_path):
@@ -169,3 +173,244 @@ def test_merge_answers_cached_and_limit_respected(tmp_path):
     cached = FakeMerger({})
     assert len(_group(tmp_path, world, cached, usage=usage, stats=stats)) == 1
     assert cached.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 根因调查校验
+# ---------------------------------------------------------------------------
+
+S = "sess-aaaa"
+FP_GIT = {"tier": 2, "value": "4c0b27ccfc04", "note": "skill 仓库 git commit"}
+FP_MD5 = {"tier": 3, "value": "d41d8", "note": "当前文件态 md5，非事发时刻"}
+
+
+def _catalog():
+    """一条完整的根因链：规则(09:00) → 生成动作(09:30) → skill 步骤(09:31) → 早期裁决(09:50) → 后来的裁决(09:59)，
+    外加一处错误产出（快照文档，没有时间戳）。"""
+    return [
+        {"id": "E-rule", "kind": "skill_rule", "source": "会话注入", "locator": f"{S}#L3",
+         "text": "规则原文", "historical": True, "session_id": S, "line_no": 3, "ts": "2026-11-29T09:00:00Z"},
+        {"id": "E-act", "kind": "generation_action", "source": "归档会话", "locator": f"{S}#L30",
+         "text": "Bash python3 -I /tmp/render.py\n→ 结果：rendered 7 module documents",
+         "session_id": S, "line_no": 30, "ts": "2026-11-29T09:30:00Z", "input": {"command": "python3 -I /tmp/render.py"}},
+        {"id": "E-step", "kind": "skill_step", "source": "归档会话", "locator": f"{S}#L40",
+         "text": "## 模块设计已通过独立评审", "session_id": S, "line_no": 40, "ts": "2026-11-29T09:31:00Z"},
+        {"id": "E-earlier", "kind": "user_verdict", "source": "归档会话", "locator": f"{S}#L50",
+         "text": "只报错，记入日志，但不作为新保存", "session_id": S, "line_no": 50,
+         "ts": "2026-11-29T09:50:00Z"},
+        {"id": "E-later", "kind": "user_verdict", "source": "归档会话", "locator": f"{S}#L60",
+         "text": "把最近删除内容的 md5 当键缓存 10 分钟", "session_id": S, "line_no": 60,
+         "ts": "2026-11-29T09:59:00Z"},
+        {"id": "E-out", "kind": "error_output", "source": "产物快照",
+         "locator": "proj-a/.pev/r1/module/output/M3/module-design.md:57",
+         "path": "proj-a/.pev/r1/module/output/M3/module-design.md", "line": 57,
+         "text": "→   57| M3-C7 以内容 MD5+操作类型为键做 10 分钟去重"},
+        {"id": "E-acc", "kind": "acceptance", "source": "归档会话", "locator": f"{S}#L70", "text": "done",
+         "session_id": S, "line_no": 70, "ts": "2026-11-29T10:10:00Z"},
+    ]
+
+
+def _located(**overrides):
+    resp = {
+        "title": "MD5 缓存机制被硬塞给 M3", "problem": "用户只说接受代价，skill 却把缓存写进 M3",
+        "cause_category": "not_followed",
+        "final_verdict_evidence_ids": ["E-later"],
+        "superseded_verdicts": [{"evidence_id": "E-earlier", "superseded_by": "E-later"}],
+        "root_cause": {"status": "located", "output_evidence_ids": ["E-out"],
+                       "action_evidence_ids": ["E-act"], "step_evidence_id": "E-step",
+                       "rule_evidence_ids": ["E-rule"], "explanation": "skill 在渲染步骤没有回查排除声明",
+                       "missing_evidence": []},
+        "inferred_adjustments": ["渲染前对照上一轮的排除声明"],
+        "timeline_evidence_ids": ["E-later", "E-out", "E-act", "E-earlier", "E-rule", "E-step", "E-acc"],
+    }
+    for key, value in overrides.items():
+        if key == "root_cause":
+            resp["root_cause"].update(value)
+        else:
+            resp[key] = value
+    return resp
+
+
+def _validate(resp, catalog=None, fp=FP_GIT):
+    return validate_investigation(resp, _catalog() if catalog is None else catalog, fp)
+
+
+def test_complete_chain_is_located():
+    result = _validate(_located())
+    assert result["root_cause"]["status"] == "located"
+    assert result["root_cause"]["missing_evidence"] == []
+    assert result["cause_category"] == "not_followed"
+
+
+def test_final_verdict_uses_later_reversal():
+    # 后来的裁决推翻了早期决定：最终有效裁决只能指向后来那条，早期的保留为“被取代”
+    result = _validate(_located())
+    assert result["final_verdict_evidence_ids"] == ["E-later"]
+    assert result["superseded_verdicts"] == [{"evidence_id": "E-earlier", "superseded_by": "E-later"}]
+    assert result["title"] == "MD5 缓存机制被硬塞给 M3"
+    assert result["inferred_adjustments"] == ["渲染前对照上一轮的排除声明"]
+
+
+def test_superseded_verdict_dropped_from_final_and_superseder_added():
+    # 模型把被取代的裁决也写进了“最终有效”，又漏了取代者：代码按取代关系修正
+    result = _validate(_located(final_verdict_evidence_ids=["E-earlier", "E-later"]))
+    assert result["final_verdict_evidence_ids"] == ["E-later"]
+    result = _validate(_located(final_verdict_evidence_ids=[]))
+    assert result["final_verdict_evidence_ids"] == ["E-later"]
+
+
+def test_timeline_sorted_by_time_and_covers_the_chain():
+    # 时间线由代码按时间戳、同会话行号排序，不采信模型给的顺序；被取代的裁决和根因链上的
+    # 生成动作、执行步骤、错误产出由代码补进时间线。规则不是事件，不进时间线。
+    result = _validate(_located(timeline_evidence_ids=["E-later", "E-out", "E-act"]))
+    assert result["timeline_evidence_ids"] == ["E-act", "E-step", "E-earlier", "E-later", "E-out"]
+
+
+def test_current_fingerprint_without_historical_rules_cannot_be_located():
+    # 只有当前文件指纹、规则也不是事发版本的：链条看着齐全也只能算部分定位（CON-5）
+    current = [dict(item, historical=False) if item["id"] == "E-rule" else item for item in _catalog()]
+    result = _validate(_located(), catalog=current, fp=FP_MD5)
+    assert result["root_cause"]["status"] == "partial"
+    assert any("事发版本" in x for x in result["root_cause"]["missing_evidence"])
+    # 事发版本的规则内容来自会话注入时，即使版本指纹只有当前 md5，规则证据仍然可用
+    assert _validate(_located(), fp=FP_MD5)["root_cause"]["status"] == "located"
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("user_verdict", "unresolved"),        # 连裁决都核对不上
+    ("error_output", "partial"),           # 后面的链条有了，缺错误产出这一环
+    ("generation_action", "partial"),
+    ("skill_step", "partial"),
+    ("skill_rule", "partial"),
+])
+def test_missing_link_blocks_located(kind, expected):
+    # 删除根因证据链中任一必需证据：案卷还在（结果照常产出），但状态不能再是 located
+    catalog = [item for item in _catalog() if item["kind"] != kind]
+    result = _validate(_located(), catalog=catalog)
+    assert result["root_cause"]["status"] == expected
+    assert result["root_cause"]["missing_evidence"]            # 缺哪一环写哪一环
+
+
+def test_only_verdict_and_error_behavior_confirmable_is_unresolved():
+    # 只能确认用户裁决和错误行为：未定位
+    catalog = [item for item in _catalog() if item["kind"] in ("user_verdict", "error_output")]
+    assert _validate(_located(), catalog=catalog)["root_cause"]["status"] == "unresolved"
+
+
+@pytest.mark.parametrize("overrides", [
+    {"action_evidence_ids": ["E-act", "E-ghost"]},      # 编造的编号
+    {"step_evidence_id": "E-ghost"},
+    {"output_evidence_ids": ["E-act"]},                 # 种类不符：拿生成动作当错误产出
+    {"rule_evidence_ids": ["E-acc"]},
+])
+def test_unknown_or_wrong_kind_references_block_located(overrides):
+    result = _validate(_located(root_cause=overrides))
+    assert result["root_cause"]["status"] == "partial"
+    assert any("无效证据编号" in x for x in result["root_cause"]["missing_evidence"])
+
+
+def test_reversed_supersession_order_is_rejected():
+    # 取代者必须晚于被取代者：顺序写反了就不采信这条取代关系，也不能保持 located
+    result = _validate(_located(final_verdict_evidence_ids=["E-earlier"],
+                                superseded_verdicts=[{"evidence_id": "E-later", "superseded_by": "E-earlier"}]))
+    assert result["superseded_verdicts"] == []
+    assert result["final_verdict_evidence_ids"] == ["E-earlier"]
+    assert result["root_cause"]["status"] == "partial"
+
+
+def test_model_partial_is_never_raised_by_code():
+    # 根因状态由模型判断：模型说没定位全，代码链条检查通过也不替它升级
+    assert _validate(_located(root_cause={"status": "partial"}))["root_cause"]["status"] == "partial"
+    assert _validate(_located(root_cause={"status": "unresolved"}))["root_cause"]["status"] == "unresolved"
+    # 模型没给状态：不能默认当成已定位
+    assert _validate(_located(root_cause={"status": "很确定"}))["root_cause"]["status"] == "partial"
+
+
+def test_missing_constraint_needs_step_and_checked_rules():
+    # 认定“缺少约束”：必须引用执行步骤和检查过的规则，并用编号写明本该覆盖它的步骤
+    base = {"status": "located", "cause_category": "missing_constraint"}
+    cited = _validate(_located(**base, root_cause={
+        "explanation": "渲染步骤 E-step 本应对照上一轮的排除声明，但规则 E-rule 里没有这条约束"}))
+    assert cited["root_cause"]["status"] == "located"
+    silent = _validate(_located(**base, root_cause={"explanation": "规则里没有写"}))
+    assert silent["root_cause"]["status"] == "partial"
+    assert any("本应覆盖" in x for x in silent["root_cause"]["missing_evidence"])
+    noted = _validate(_located(**base, root_cause={
+        "explanation": "", "missing_evidence": ["步骤 E-step 本应覆盖该约束"]}))
+    assert noted["root_cause"]["status"] == "located"
+    no_rules = _validate(_located(**base, root_cause={"rule_evidence_ids": [],
+                                                      "explanation": "步骤 E-step 本应覆盖"}))
+    assert no_rules["root_cause"]["status"] == "partial"
+
+
+def test_unknown_cause_category_cannot_be_located():
+    result = _validate(_located(cause_category="模型自创的类别"))
+    assert result["cause_category"] is None and result["root_cause"]["status"] == "partial"
+
+
+def test_garbage_response_degrades_without_raising():
+    # 模型回答不是预期结构（或根本没调用成）：照常产出结果，状态未定位，补证清单说明原因
+    for resp in (None, "不是字典", {"root_cause": "x", "final_verdict_evidence_ids": "E-later"}):
+        result = validate_investigation(resp, _catalog(), FP_GIT)
+        assert result["root_cause"]["status"] == "unresolved"
+        assert result["root_cause"]["missing_evidence"]
+
+
+def test_investigation_prompt_offers_numbered_evidence_only():
+    prompt = render_investigation_prompt(_catalog())
+    assert "[E-out] error_output proj-a/.pev/r1/module/output/M3/module-design.md:57" in prompt
+    assert "M3-C7 以内容 MD5" in prompt and "规则原文" in prompt
+    assert "只报错，记入日志" in prompt                       # 裁决原文给到，模型只需引用编号
+    assert prompt.count("[E-") == 7
+
+
+class FakeInvestigator:
+    def __init__(self, answer):
+        self.answer, self.calls = answer, []
+
+    def chat(self, messages):
+        self.calls.append(messages[-1]["content"])
+        return self.answer if isinstance(self.answer, str) else json.dumps(self.answer, ensure_ascii=False)
+
+
+def _investigate(tmp_path, group, answer, name="i", usage=None):
+    model = FakeInvestigator(answer)
+    result = investigate_group(group, _catalog(), FP_GIT, model, AnalysisCache(tmp_path / name),
+                               usage or UsageTracker(tmp_path / f"u-{name}"), 5_000_000, stats)
+    return result, model
+
+
+stats = {}
+
+
+def test_investigate_group_validates_and_reports_highest_severity(tmp_path):
+    result, model = _investigate(tmp_path, {"severities": ["high", "severe", "normal"]}, _located(), name="a")
+    assert model.calls and "E-step" in model.calls[0]
+    assert result["root_cause"]["status"] == "located"
+    assert result["severity"] == "severe"
+    assert _investigate(tmp_path, {}, _located(), name="b")[0]["severity"] == "normal"
+
+
+def test_investigate_group_cached_by_prompt(tmp_path):
+    group = {"severities": ["high"]}
+    first, m1 = _investigate(tmp_path, group, _located(), name="c")
+    second, m2 = _investigate(tmp_path, group, "不该被调用", name="c")
+    assert m2.calls == [] and second == first
+
+
+def test_investigate_group_failure_or_limit_is_unresolved(tmp_path):
+    # 调用失败 / 超当日限额：不抛异常，案卷照常产出且为未定位
+    class Boom:
+        def chat(self, messages):
+            raise RuntimeError("网络错误")
+
+    result = investigate_group({}, _catalog(), FP_GIT, Boom(), AnalysisCache(tmp_path / "d"),
+                               UsageTracker(tmp_path / "ud"), 5_000_000, {})
+    assert result["root_cause"]["status"] == "unresolved"
+    assert any("没有执行" in x for x in result["root_cause"]["missing_evidence"])
+
+    usage = UsageTracker(tmp_path / "ul")
+    usage.record_tokens(5_000_000)
+    result = investigate_group({}, _catalog(), FP_GIT, FakeInvestigator(_located()),
+                               AnalysisCache(tmp_path / "e"), usage, 5_000_000, {})
+    assert result["root_cause"]["status"] == "unresolved"
