@@ -1,5 +1,6 @@
-"""rsi CLI：collect（P0 归档）+ distill（P1 发现组卷）。"""
+"""rsi CLI：collect（P0 归档）+ distill（P1 根因调查报告）。"""
 import argparse
+import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -23,13 +24,14 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--projects-root", default=str(Path.home() / ".claude" / "projects"))
     c.add_argument("--targets-dir", default=str(REPO_ROOT / "targets"))
     c.add_argument("--data-dir", default=str(REPO_ROOT / ".data"))
-    d = sub.add_parser("distill", help="归档 → 事件 → LLM 自动发现立案 → 五件套卷宗")
+    d = sub.add_parser("distill", help="归档 → 自动发现 → 证据确认并案 → 根因调查 → 案卷与问题总目录")
     d.add_argument("--skill", required=True, help="对象卡名（targets/<skill>.yaml）")
     d.add_argument("--targets-dir", default=str(REPO_ROOT / "targets"))
     d.add_argument("--data-dir", default=str(REPO_ROOT / ".data"))
     d.add_argument("--config", default=str(REPO_ROOT / "config.yaml"),
                    help="平台配置（模板 config.example.yaml，key 自填）")
-    d.add_argument("--reanalyze", action="store_true", help="忽略 LLM 分析缓存强制重析")
+    d.add_argument("--reanalyze", action="store_true",
+                   help="忽略缺陷分析与根因调查的缓存、强制重跑（材料未变的选材缓存仍复用）")
     return p
 
 
@@ -90,16 +92,50 @@ def main(argv: Optional[List[str]] = None) -> int:
     return 2
 
 
+def _attach_anchors(packet: dict, proposal: dict, artifacts_root: Path) -> None:
+    """把缺陷分析给出的锚点交给证据目录。锚点必须能在快照里解析出行来；核对不上的丢弃并记进选材记录。"""
+    kept, dropped = [], []
+    for anchor in ((proposal.get("response") or {}).get("anchors") or []):
+        if (isinstance(anchor, dict)
+                and read_snapshot_lines(artifacts_root, str(anchor.get("file") or ""), anchor.get("line"),
+                                        project=packet.get("project")) is not None):
+            kept.append({"file": anchor.get("file"), "line": anchor.get("line"),
+                         "note": anchor.get("note") or ""})
+        else:
+            dropped.append(anchor)
+    packet["anchors"] = kept
+    if isinstance(packet.get("evidence"), dict):
+        packet["evidence"]["anchors_dropped"] = dropped
+
+
+def _selection_record(packet: dict) -> dict:
+    record = {"hash": packet["hash"], "session_id": packet["session_id"], "line_no": packet["line_no"],
+              "behavior_note": packet.get("behavior_note")}
+    record.update(packet.get("evidence") or {})
+    return record
+
+
+def _group_rules(group: dict, rules_of: dict) -> list:
+    """事发（种子）会话解析出的规则优先；事发会话拿不到规则时，才用组内其他会话的规则。"""
+    for sid in group.get("session_ids") or []:
+        if rules_of.get(sid):
+            return rules_of[sid]
+    return []
+
+
 def _distill(args) -> int:
     from collector.discover import collect_packets, judge_packets
-    from collector.dossier import build_case
+    from collector.dossier import STATUS_LABEL, build_case, p2_eligible_cases, write_case_index, write_severe_notices
+    from collector.evidence import build_evidence_catalog, build_packet_evidence, read_snapshot_lines
     from collector.extract import parse_session_file
     from collector.fingerprint import resolve_fingerprint
+    from collector.investigate import group_same_problem, investigate_group
+    from collector.rules import declared_artifact_root, load_historical_rules
     from collector.llm import (AnalysisCache, DeepSeekClient, LLMError,
                                UsageTracker, load_llm_config)
     from collector.snapshots import iter_decisions
-    from collector.stitch import build_graph, candidate_edges
-    from collector.store import init_db, insert_events, load_events
+    from collector.stitch import build_graph
+    from collector.store import init_db, insert_events
 
     card = load_card(Path(args.targets_dir) / f"{args.skill}.yaml")
     data_dir = Path(args.data_dir)
@@ -122,76 +158,97 @@ def _distill(args) -> int:
     proj_dirs = sorted(p for p in archive_root.iterdir() if p.is_dir()
                        and (names is None or p.name in names))
 
+    # 1. 解析归档。报告只用这一次从归档读出的事件：事件库只增不删，库里可能还留着归档里已经没有的旧行。
     conn = init_db(data_dir / "events.db")
-    sessions_by_proj = {}
+    events_of, project_of, session_files = {}, {}, {}
     for proj_dir in proj_dirs:
         files = sorted(proj_dir.glob("*.jsonl"))
         added = 0
         for f in files:
-            added += insert_events(conn, parse_session_file(f))
+            events_of[f.stem] = parse_session_file(f)
+            project_of[f.stem] = proj_dir.name
+            session_files[f.stem] = f
+            added += insert_events(conn, events_of[f.stem])       # 事件仍按原方式幂等入库
         added += insert_events(conn, iter_decisions(data_dir / "artifacts" / proj_dir.name))
         print(f"解析 {proj_dir.name}: {len(files)} 会话，事件新增 {added}")
-        sessions_by_proj[proj_dir.name] = [f.stem for f in files]
-    all_events = load_events(conn)
+    all_events = [e for events in events_of.values() for e in events]
+    artifacts_root = data_dir / "artifacts"
 
+    # 2. 自动发现：每个会话先定版本指纹与事发规则，再逐条纠偏建包、判定是否立案
     graph = build_graph(archive_root)
     cache = AnalysisCache(data_dir)
     select_cache = AnalysisCache(data_dir, filename="select-cache.jsonl")
     if args.reanalyze:
-        cache._index.clear()                 # 只强制重析；选材材料没变时仍复用缓存
-
-    packets = []
-    stats = {"select_calls": 0, "analysis_calls": 0,
-             "select_cache_hits": 0, "analysis_cache_hits": 0}
-    for proj_dir in proj_dirs:
-        for f in sorted(proj_dir.glob("*.jsonl")):
-            packets.extend(collect_packets(
-                load_events(conn, session_id=f.stem), f,
-                artifacts_root=data_dir / "artifacts", project=proj_dir.name,
-                select_client=client, select_cache=select_cache,
-                usage=usage, token_limit=config.daily_token_limit, stats=stats))
+        cache._index.clear()                 # 强制缺陷分析、并案与根因调查；选材材料没变时仍复用缓存
+    stats = {"select_calls": 0, "analysis_calls": 0, "merge_calls": 0, "investigation_calls": 0,
+             "select_cache_hits": 0, "analysis_cache_hits": 0, "merge_cache_hits": 0,
+             "investigation_cache_hits": 0}
+    fingerprints, rules_of, packets = {}, {}, []
+    for sid, f in sorted(session_files.items()):
+        events = events_of[sid]
+        invokes = [e for e in events if e["kind"] == "skill.invoke"]
+        start = next((e for e in events if e["kind"] == "session.start"), None)
+        fingerprints[sid] = resolve_fingerprint(
+            card.install, [e["payload"]["text"] for e in invokes],
+            start["payload"].get("first_ts") if start else None)
+        rules_of[sid] = load_historical_rules(card.install, invokes, fingerprints[sid])
+        packets.extend(collect_packets(
+            events, f, artifacts_root=artifacts_root, project=project_of[sid],
+            select_client=client, select_cache=select_cache,
+            usage=usage, token_limit=config.daily_token_limit, stats=stats,
+            artifact_root=declared_artifact_root(card.artifacts, rules_of[sid])))
     proposals = judge_packets(packets, client, cache,
                               usage=usage, token_limit=config.daily_token_limit,
                               stats=stats)
 
-    fingerprint_cache = {}
-    established = [p for p in proposals if p["established"]]
-    built = 0
-    for prop in established:
-        seed = prop["session_id"]
-        proj = next((n for n, sids in sessions_by_proj.items() if seed in sids), None)
-        if proj is None:
+    # 3. 并案之前：每条纠偏各自的证据目录（锚点先在快照里核对）
+    packet_of = {p["hash"]: p for p in packets}
+    evidence_of = {}
+    for prop in proposals:
+        pkt = packet_of.get(prop["hash"])
+        if pkt is None:
             continue
-        cand = candidate_edges([seed], graph)
-        linked = {seed}
-        for e in cand:
-            linked.update((e["a"], e["b"]))
-        cl = {"sessions": sorted(linked), "edges": cand}   # 候选边只作发现记录，不代表并案
-        if seed not in fingerprint_cache:
-            invokes = [e["payload"]["text"] for e in all_events
-                       if e["kind"] == "skill.invoke" and e["session_id"] == seed]
-            start = next((e for e in all_events
-                          if e["kind"] == "session.start" and e["session_id"] == seed), None)
-            fingerprint_cache[seed] = resolve_fingerprint(
-                card.install, invokes, start["payload"].get("first_ts") if start else None)
-        case_id = f"{seed[:8]}-{prop['hash'][:6]}"
-        out = data_dir / "cases" / proj / case_id
-        if out.exists():
-            continue
-        build_case(prop, case_id, proj, all_events, cl, graph,
-                   data_dir / "artifacts", fingerprint_cache[seed],
-                   data_dir / "cases")
-        built += 1
-        print(f"立案 {case_id} → {out}（5 文件，入案 {len(cl['sessions'])} 会话）")
+        _attach_anchors(pkt, prop, artifacts_root)
+        evidence_of[prop["hash"]] = build_packet_evidence(
+            pkt, all_events, rules_of.get(prop["session_id"]) or [], artifacts_root)
 
-    llm_calls = stats["select_calls"] + stats["analysis_calls"]
-    print(f"纠偏包 {len(packets)} 个，LLM 调用 {llm_calls} 次"
-          f"（选材 {stats['select_calls']} 次，分析 {stats['analysis_calls']} 次；"
-          f"缓存命中：选材 {stats['select_cache_hits']} 次，"
-          f"分析 {stats['analysis_cache_hits']} 次；"
+    # 4. 证据确认并案 → 根因调查 → 两文件案卷。每次按当前材料重写，不因案卷目录已存在而跳过。
+    groups = group_same_problem(proposals, packets, graph, evidence_of, client, cache,
+                                usage, config.daily_token_limit, stats)
+    cases = []
+    for group in groups:
+        seed = packet_of[group["seed_hash"]]
+        sid = seed["session_id"]
+        catalog = build_evidence_catalog(group, packets, all_events,
+                                         _group_rules(group, rules_of), artifacts_root)
+        investigation = investigate_group(group, catalog, fingerprints[sid], client, cache,
+                                          usage, config.daily_token_limit, stats)
+        case_id = f"{sid[:8]}-{group['seed_hash'][:6]}"
+        out = build_case(case_id, project_of[sid], investigation, catalog, fingerprints[sid],
+                         [_selection_record(packet_of[h]) for h in group["proposal_hashes"]],
+                         data_dir / "cases")
+        cases.append(json.loads((out / "case.json").read_text(encoding="utf-8")))
+        status = investigation["root_cause"]["status"]
+        print(f"立案 {case_id} → {out}（{STATUS_LABEL[status]}，"
+              f"{len(group['proposal_hashes'])} 条纠偏，{len(group['session_ids'])} 个会话）")
+
+    index_path = write_case_index(cases, data_dir / "cases")
+    notices = write_severe_notices(cases, data_dir)
+    eligible = p2_eligible_cases(data_dir / "cases")
+    by_status = {status: sum(1 for c in cases if c["root_cause"]["status"] == status)
+                 for status in STATUS_LABEL}
+
+    calls = sum(stats[k] for k in ("select_calls", "analysis_calls", "merge_calls", "investigation_calls"))
+    print(f"纠偏包 {len(packets)} 个，LLM 调用 {calls} 次"
+          f"（选材 {stats['select_calls']} 次，分析 {stats['analysis_calls']} 次，"
+          f"并案 {stats['merge_calls']} 次，根因调查 {stats['investigation_calls']} 次；"
+          f"缓存命中：选材 {stats['select_cache_hits']} 次，分析 {stats['analysis_cache_hits']} 次，"
+          f"并案 {stats['merge_cache_hits']} 次，根因调查 {stats['investigation_cache_hits']} 次；"
           f"当日已用 {usage.tokens_today()}/{config.daily_token_limit} token）")
-    print(f"立案 {len(established)}（新建 {built}）")
-    notices = data_dir / "notices" / "severe.md"
-    if notices.is_file():
-        print(f"severe 通知 → {notices}")
+    print(f"立案 {len(cases)} 案（已定位 {by_status['located']}、部分定位 {by_status['partial']}、"
+          f"未定位 {by_status['unresolved']}；可进入 P2 {len(eligible)} 案）")
+    print(f"问题总目录 → {index_path}")
+    severe = [c for c in cases if c["severity"] == "severe"]
+    if severe:
+        print(f"severe 通知 → {notices}（{len(severe)} 案）")
     return 0

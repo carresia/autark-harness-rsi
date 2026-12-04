@@ -4,7 +4,8 @@ import re
 
 import pytest
 
-from collector.investigate import group_same_problem, investigate_group, render_investigation_prompt, validate_investigation
+from collector.investigate import (_merge_view, group_same_problem, investigate_group,
+                                  render_investigation_prompt, validate_investigation)
 from collector.llm import AnalysisCache, UsageTracker
 
 A, B, C = "sess-aaaa", "sess-bbbb", "sess-cccc"
@@ -262,8 +263,8 @@ def test_superseded_verdict_dropped_from_final_and_superseder_added():
 def test_timeline_sorted_by_time_and_covers_the_chain():
     # 时间线由代码按时间戳、同会话行号排序，不采信模型给的顺序；被取代的裁决和根因链上的
     # 生成动作、执行步骤、错误产出由代码补进时间线。规则不是事件，不进时间线。
-    result = _validate(_located(timeline_evidence_ids=["E-later", "E-out", "E-act"]))
-    assert result["timeline_evidence_ids"] == ["E-act", "E-step", "E-earlier", "E-later", "E-out"]
+    result = _validate(_located(timeline_evidence_ids=["E-later", "E-rule", "E-out", "E-act"]))
+    assert result["timeline_evidence_ids"] == ["E-act", "E-step", "E-earlier", "E-later", "E-out"]   # 规则被剔除
 
 
 def test_current_fingerprint_without_historical_rules_cannot_be_located():
@@ -414,3 +415,33 @@ def test_investigate_group_failure_or_limit_is_unresolved(tmp_path):
     result = investigate_group({}, _catalog(), FP_GIT, FakeInvestigator(_located()),
                                AnalysisCache(tmp_path / "e"), usage, 5_000_000, {})
     assert result["root_cause"]["status"] == "unresolved"
+
+
+def test_investigation_view_keeps_rules_when_actions_fill_the_budget():
+    # 一个回合里有上百个工具调用时，规则证据排在目录末尾，不能因为超长被挤掉——它是定位根因必需的一环
+    catalog = [{"id": f"E-act{n}", "kind": "generation_action", "source": "归档会话",
+                "locator": f"s#L{n}", "text": "x" * 3_000, "input": {"content": "c" * 5_000}}
+               for n in range(80)]
+    catalog.append({"id": "E-rule", "kind": "skill_rule", "source": "会话注入",
+                    "locator": "s#L1", "text": "规则原文"})
+    prompt = render_investigation_prompt(catalog)
+    assert "[E-rule] skill_rule s#L1\n规则原文" in prompt
+    assert "[E-act79]" in prompt                       # 离质疑最近的动作在
+    assert len(prompt) < 200_000
+
+
+def test_merge_view_is_compact_and_skips_behavior_candidates():
+    # 并案只看裁决和错误产出的位置：没核实的“行为候选”不进并案提示词，长正文截短——每一对候选都要
+    # 问一次模型，提示词必须小
+    items = [
+        {"id": "E-v", "kind": "user_verdict", "source": "归档会话", "locator": "s#L9", "text": "裁" * 5_000},
+        {"id": "E-b", "kind": "error_output", "source": "归档会话", "locator": "s#L5", "text": "Bash rm -rf data"},
+        {"id": "E-act", "kind": "generation_action", "source": "归档会话", "locator": "s#L5", "text": "a" * 3_000},
+        {"id": "E-doc", "kind": "error_output", "source": "产物快照", "locator": "p/m.md:53",
+         "text": "d" * 3_000},
+        {"id": "E-acc", "kind": "acceptance", "source": "归档会话", "locator": "s#L20", "text": "done"},
+    ]
+    view = _merge_view(items)
+    assert "[E-b]" not in view and "[E-acc]" not in view
+    assert "[E-v]" in view and "[E-doc]" in view and "[E-act]" in view
+    assert len(view) <= 4_200

@@ -132,23 +132,52 @@ def _prior_behavior(session_path: Path, typed_lines: List[int], corr_line: int) 
     """
     if not any(t < corr_line for t in typed_lines):
         return "", "会话首条发言，之前无行为"
-    return _behavior_prompt(collect_behavior_events(session_path, typed_lines, corr_line),
-                            typed_lines, corr_line)
+    text, note, _ = _behavior_prompt(collect_behavior_events(session_path, typed_lines, corr_line),
+                                     typed_lines, corr_line)
+    return text, note
 
 
-def _behavior_prompt(events: List[dict], typed_lines: List[int], corr_line: int) -> Tuple[str, str]:
-    """结构化行为事件 → (提示词文本, 说明)。回看范围由 collect_behavior_events 决定，与证据目录同源。"""
-    text = "\n".join(_render_behavior(events))
+def _behavior_prompt(events: List[dict], typed_lines: List[int],
+                     corr_line: int) -> Tuple[str, str, List[dict]]:
+    """结构化行为事件 → (提示词文本, 说明, 进入证据目录的事件)。
+
+    回看范围由 collect_behavior_events 决定。超过 MAX_BEHAVIOR_CHARS 时提示词只留末尾（离用户发言
+    更近的部分），证据目录也只收这段保留下来的事件——一次回合里上百个工具调用不能把
+    案卷和后续提示词撑爆；省略量写进说明。
+    """
+    full = _render_behavior(events)
+    text = "\n".join(full)
     first = min((e["round"] for e in events), default=None)
     if first is None:
         note = "之前的行为里没有助手输出"
     else:   # 回合数按用户发言行号数，助手没有任何输出的回合也算在内
         note = f"第 {first} 行起的 {sum(1 for t in typed_lines if first <= t < corr_line)} 个回合"
     if len(text) > MAX_BEHAVIOR_CHARS:
-        omitted = len(text) - MAX_BEHAVIOR_CHARS
-        text = text[-MAX_BEHAVIOR_CHARS:]
-        note += f"（超长，省略前 {omitted} 字符，保留末尾）"
-    return text, note
+        full_len = len(text)
+        text, kept = _render_events_tail(events, MAX_BEHAVIOR_CHARS)
+        note += f"（超长，省略前 {full_len - len(text)} 字符，保留末尾）"
+        events = kept
+    return text, note, events
+
+
+def _render_event(ev: dict) -> str:
+    if ev["kind"] == "text":
+        return f"[文本] {ev['text'][:MAX_TEXT_BLOCK]}"
+    if ev["kind"] == "tool_use":
+        return f"[工具调用] {_tool_use_label({'name': ev['tool'], 'input': ev['input']})}"
+    return f"[工具结果] {str(ev['text'])[:MAX_TOOL_RESULT]}"
+
+
+def _render_events_tail(events: List[dict], budget: int) -> Tuple[str, List[dict]]:
+    """逐条渲染，从末尾往前累加到预算为止：按整条事件截断，返回 (文本, 保留的事件)。"""
+    parts = [(ev, _render_event(ev)) for ev in events]
+    kept, used = [], 0
+    for ev, rendered in reversed(parts):
+        if kept and used + len(rendered) + 1 > budget:
+            break
+        kept.insert(0, (ev, rendered))
+        used += len(rendered) + 1
+    return "\n".join(rendered for _, rendered in kept), [ev for ev, _ in kept]
 
 
 def _render_behavior(events: List[dict]) -> List[str]:
@@ -605,9 +634,10 @@ def collect_packets(events: List[dict], session_path: Path,
                 and ln < (e["payload"].get("line_no") or 0) and (nxt is None or e["payload"]["line_no"] < nxt)]
 
         behavior_events = collect_behavior_events(session_path, typed_lines, ln)
-        behavior_text, behavior_note = (
-            "", "会话首条发言，之前无行为") if not any(t < ln for t in typed_lines) \
-            else _behavior_prompt(behavior_events, typed_lines, ln)
+        behavior_text, behavior_note = "", "会话首条发言，之前无行为"
+        if any(t < ln for t in typed_lines):
+            behavior_text, behavior_note, behavior_events = _behavior_prompt(
+                behavior_events, typed_lines, ln)
         ref_sids = SID_RE.findall(p["text"])
         quotes = _extract_quotes(p["text"])
         literal_paths = _extract_literal_paths(p["text"])
@@ -643,10 +673,10 @@ def collect_packets(events: List[dict], session_path: Path,
 def judge_packets(packets: List[dict], client, cache, usage=None,
                   token_limit: int = 5_000_000, stats=None) -> List[dict]:
     """逐包判断；usage 提供时遵守每日 token 限额。stats 给出时累计实际调用与缓存命中。"""
-    from collector.llm import analyze_packet
+    from collector.llm import analyze_packet, cached_analysis
     proposals = []
     for pkt in packets:
-        cached = cache.get(pkt["hash"], prompt=render_prompt(pkt)) is not None
+        cached = cached_analysis(cache, pkt["hash"], render_prompt(pkt)) is not None
         if cached and stats is not None:
             stats["analysis_cache_hits"] = stats.get("analysis_cache_hits", 0) + 1
         if not cached and usage is not None and usage.tokens_today() >= token_limit:

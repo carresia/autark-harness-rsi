@@ -19,6 +19,11 @@ class LLMError(Exception):
     pass
 
 
+# 缓存键的用途前缀：缺陷分析、并案（investigate.py）、根因调查（investigate.py）各用各的键，
+# 避免不同用途共用同一个键。实施前写入的分析缓存行没有前缀，读取时回退查一次（见 cached_analysis）。
+ANALYSIS_PREFIX = "analysis"
+
+
 @dataclass
 class LLMConfig:
     api_key: str
@@ -113,7 +118,8 @@ class DeepSeekClient:
 class AnalysisCache:
     """JSONL 响应缓存，默认用于分析；选材通过独立 filename 使用同一实现。
 
-    2026-12-04 起分析缓存键 = packet hash + 实际发出提示词的内容指纹。
+    2026-12-04 起分析缓存键 = packet hash + 实际发出提示词的内容指纹；同日起键带用途前缀
+    （analysis: / merge: / investigation:），见 ANALYSIS_PREFIX。
 
     提示词内容变了（选中的文档不同、行为记录不同等）→ 指纹变 → 自动判定未命中、
     重新调用；提示词没变 → 零调用。旧缓存行没有 prompt_fp 字段时，视为与任何新
@@ -158,10 +164,16 @@ class AnalysisCache:
                                ensure_ascii=False) + "\n")
 
 
+def cached_analysis(cache: AnalysisCache, packet_hash: str, prompt: str) -> Optional[dict]:
+    """读分析缓存：先查带 analysis: 前缀的键，没有再查不带前缀的旧行。两种都必须提示词指纹一致才算命中。"""
+    return (cache.get(f"{ANALYSIS_PREFIX}:{packet_hash}", prompt=prompt)
+            or cache.get(packet_hash, prompt=prompt))
+
+
 def analyze_packet(packet: dict, client, cache: AnalysisCache) -> dict:
     from collector.discover import render_prompt      # 延迟导入避免环
     prompt = render_prompt(packet)
-    cached = cache.get(packet["hash"], prompt=prompt)
+    cached = cached_analysis(cache, packet["hash"], prompt)
     if cached is not None:
         return cached
     messages = [{"role": "user", "content": prompt}]
@@ -177,6 +189,6 @@ def analyze_packet(packet: dict, client, cache: AnalysisCache) -> dict:
     except (json.JSONDecodeError, ValueError):
         return {"error": raw[:500]}
     if isinstance(response, dict):
-        cache.put(packet["hash"], response, prompt=prompt)
+        cache.put(f"{ANALYSIS_PREFIX}:{packet['hash']}", response, prompt=prompt)
         return response
     return {"error": raw[:500]}

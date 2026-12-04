@@ -420,3 +420,27 @@ def test_candidate_docs_come_only_from_declared_artifact_root(tmp_path):
                            project="proj-a", artifact_root="docs/")
     assert [x["content"] for x in pkts[0]["file_contents"]] == ["1|声明根目录下的正文"]
     assert pkts[0]["artifact_root"] == "docs"
+
+
+def test_long_behavior_keeps_only_the_tail_as_evidence(tmp_path):
+    # 质疑之前的行为超过 12,000 字符：提示词只留末尾，证据目录也只收保留下来的那一段（离质疑最近的
+    # 行为），并在说明里记下省略量——一次上百个工具调用的回合不能把案卷和后续提示词撑爆
+    from conftest import add_user_tool_result
+    from collector.evidence import build_packet_evidence
+    p = make_session(tmp_path, WD, "sid00001")
+    add_user_typed(p, "开始", line_uuid="u1")
+    for n in range(80):
+        ts = f"2026-11-28T11:{n // 60:02d}:{n % 60:02d}.000Z"
+        add_assistant(p, [{"type": "tool_use", "id": f"b{n}", "name": "Bash",
+                           "input": {"command": f"step {n} " + "x" * 200}}], ts=ts)
+        add_user_tool_result(p, f"b{n}", f"result {n} " + "y" * 150, ts=ts)
+    add_user_typed(p, "为什么这么复杂？？", line_uuid="u2")
+    events = parse_session_file(p)
+    (pkt,) = collect_packets(events, p)
+    uses = [e for e in pkt["behavior_events"] if e["kind"] == "tool_use"]
+    assert 0 < len(uses) < 80
+    assert "省略前" in pkt["behavior_note"]
+    assert uses[-1]["input"]["command"].startswith("step 79")     # 保留的是离质疑最近的那一段
+    assert len(pkt["behavior_text"]) <= 12_000
+    items = build_packet_evidence(pkt, events, [], None)
+    assert len([i for i in items if i["kind"] == "generation_action"]) == len(uses)

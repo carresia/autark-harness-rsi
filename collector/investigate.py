@@ -9,16 +9,22 @@ import json
 import re
 from typing import Dict, List, Optional
 
+from collector.evidence import ARCHIVE
 from collector.stitch import candidate_edges
 
 MERGE_PREFIX = "merge"
 # 能支持“同一个问题”的证据种类；验收与夸赞说明的是修正之后的事，不能拿来并案
 MERGE_KINDS = ("user_verdict", "error_output", "generation_action", "skill_step", "skill_rule")
+# 并案提示词：每一对候选都要问一次模型，必须小。只看裁决、错误产出的位置和动作的概要。
 _VIEW_ORDER = {"user_verdict": 0, "error_output": 1, "skill_step": 2,
                "generation_action": 3, "skill_rule": 4}
-_VIEW_TEXT_CAP = {"skill_rule": 300}      # 规则正文只留开头：并案看的是裁决与错误产出
-_VIEW_DEFAULT_CAP = 1_200
-_VIEW_TOTAL_CAP = 16_000                  # 每一侧证据目录在提示词里的上限（字符）
+_VIEW_TEXT_CAP = {"user_verdict": 1_200, "error_output": 600, "skill_step": 300,
+                  "generation_action": 300, "skill_rule": 150}
+_VIEW_DEFAULT_CAP = 300
+_VIEW_TOTAL_CAP = 4_000                   # 每一侧证据目录在并案提示词里的上限（字符）
+# 调查提示词：要能读到规则原文和裁决原文。收纳优先级 = 超出总量时谁先被略去（规则排在前面）。
+_INVEST_ORDER = {"user_verdict": 0, "skill_rule": 1, "error_output": 2,
+                 "skill_step": 3, "generation_action": 4}
 
 MERGE_PROMPT = """你是"个人 skill 进化平台"的并案审核员。下面是两条用户纠偏各自的证据目录，每条证据有编号、类型、定位和正文节选。请判断这两条纠偏是否指向同一个问题。
 
@@ -73,24 +79,43 @@ def _chat_json(prefix: str, prompt: str, client, cache, usage, token_limit: int,
     return resp
 
 
-_CONTENT_EXCERPT = 2_000                 # 调查视图里 Write 入参 content 的节选长度
+_CONTENT_EXCERPT = 1_200                 # 调查视图里 Write 入参 content 的节选长度
+
+
+def _is_behavior_candidate(item: dict) -> bool:
+    """标着“质疑之前的生成动作（没有产物文档可定位）”的错误产出：还没核实，不算并案依据。"""
+    return item.get("kind") == "error_output" and item.get("source") == ARCHIVE
 
 
 def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool = False) -> str:
     """提示词里的证据目录：每条一行“[编号] 类型 定位”，下面是正文节选。
 
     merge=True（并案用）：按类型排优先级（裁决、错误产出在前），只留能支持并案的种类，
-    总量超上限时略去排在后面的；同一行的“生成动作”和“错误行为候选”正文相同，只列一次。
+    不收还没核实的“行为候选”；同一行的“生成动作”和“错误行为候选”正文相同，只列一次。
     merge=False（调查用）：保持目录顺序，所有种类都列；生成动作另带工具入参 content 节选。
+    总量超上限时按优先级略去（裁决、规则最优先；生成动作从离质疑最近的往前收）。
     """
-    seq = enumerate(items or [])
-    if merge:
-        seq = sorted(seq, key=lambda t: (_VIEW_ORDER.get(t[1].get("kind"), 99), t[0]))
-    lines, used, shown = [], 0, {}
-    for _, item in seq:
-        kind, locator = item.get("kind"), item.get("locator")
-        if merge and kind not in MERGE_KINDS:
+    order = _VIEW_ORDER if merge else _INVEST_ORDER
+    seq = [(n, item) for n, item in enumerate(items or [])
+           if not merge or (item.get("kind") in MERGE_KINDS and not _is_behavior_candidate(item))]
+    # 第一遍按优先级决定收哪些（生成动作从离质疑最近的往前收），第二遍按显示顺序渲染
+    included, used = [], 0
+    for n, item in sorted(seq, key=lambda t: (order.get(t[1].get("kind"), 99),
+                                              -t[0] if t[1].get("kind") == "generation_action" else t[0])):
+        text = (item.get("text") or "").strip()
+        size = len(text[:caps.get(item.get("kind"), _VIEW_DEFAULT_CAP)])
+        if not merge and item.get("kind") == "generation_action":
+            content = (item.get("input") or {}).get("content")
+            size += _CONTENT_EXCERPT if isinstance(content, str) and content.strip() else 0
+        if included and used + size + len(str(item.get("locator"))) + 60 > total_cap:
             continue
+        included.append((n, item))
+        used += size + len(str(item.get("locator"))) + 60
+    if merge:
+        included.sort(key=lambda t: (order.get(t[1].get("kind"), 99), t[0]))
+    lines, shown = [], {}
+    for _, item in included:              # 收哪些已在第一遍定好，这里不再按总量截断
+        kind, locator = item.get("kind"), item.get("locator")
         repeated = locator in shown
         if merge and kind == "generation_action" and repeated:
             continue
@@ -108,11 +133,7 @@ def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool =
                 extra = "工具入参 content 节选：" + (
                     content if len(content) <= _CONTENT_EXCERPT
                     else content[:_CONTENT_EXCERPT] + f"…（全文 {len(content)} 字符）") + "\n"
-        block = f"[{item.get('id')}] {kind} {locator}\n{text}\n{extra}"
-        if lines and used + len(block) > total_cap:
-            continue
-        lines.append(block)
-        used += len(block)
+        lines.append(f"[{item.get('id')}] {kind} {locator}\n{text}\n{extra}")
     return "\n".join(lines) or "（无证据）"
 
 
@@ -231,10 +252,10 @@ _CHAIN = (
     ("step_evidence_id", "skill_step", "缺少 skill 执行步骤证据"),
     ("rule_evidence_ids", "skill_rule", "缺少事发版本 skill 规则证据"),
 )
-_INVEST_TEXT_CAP = {"user_verdict": 4_000, "error_output": 3_000, "generation_action": 1_500,
-                    "skill_step": 2_000, "skill_rule": 40_000,
-                    "acceptance": 1_000, "positive_feedback": 1_000}
-_INVEST_TOTAL_CAP = 120_000
+_INVEST_TEXT_CAP = {"user_verdict": 4_000, "error_output": 3_000, "generation_action": 800,
+                    "skill_step": 1_500, "skill_rule": 40_000,
+                    "acceptance": 500, "positive_feedback": 500}
+_INVEST_TOTAL_CAP = 150_000
 
 INVESTIGATION_PROMPT = """你是"个人 skill 进化平台"的根因调查员。下面是一个问题的证据目录，每条证据有编号、类型、定位和正文。请沿“最终有效的用户裁决 → 错误产出或行为 → 生成动作 → skill 执行步骤 → 当时版本的具体规则或缺失的约束”逐环引用证据编号，写出根因调查结果。
 
@@ -247,6 +268,7 @@ INVESTIGATION_PROMPT = """你是"个人 skill 进化平台"的根因调查员。
 - 认定 missing_constraint 时：必须引用检查过的规则（rule_evidence_ids）和执行步骤（step_evidence_id），并在 explanation 或 missing_evidence 里用证据编号写明本应覆盖该约束的步骤。
 - 没有证据的环节写进 missing_evidence，不要推测补齐。
 - 标着“质疑之前的生成动作（没有产物文档可定位）”的错误产出只是候选：它是不是错误行为由你判断，不是就不要引用。
+- timeline_evidence_ids：调查经过里要列的事件（关键行为、产出、用户裁决和后续回应）。规则不是事件，不要放进来。
 - 调整方向：用户明确要求以最终有效裁决原文为准，不用你改写；你只写 inferred_adjustments（模型推断出的调整建议）。
 
 【证据目录】
@@ -377,7 +399,8 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
 
     # 5. 时间线：调查经过必须覆盖根因链上的事件（生成动作、执行步骤、错误产出）和全部用户裁决
     #    （含被取代的）。模型漏掉的由代码补上；代码按时间排序，没有时间戳的（快照文档）排在后面。
-    timeline = _refs(resp.get("timeline_evidence_ids"), None, by_id, problems, "时间线")
+    timeline = [i for i in _refs(resp.get("timeline_evidence_ids"), None, by_id, problems, "时间线")
+                if by_id[i].get("kind") != "skill_rule"]
     chain_events = (final + [p["evidence_id"] for p in superseded]
                     + chain["output_evidence_ids"] + chain["action_evidence_ids"]
                     + ([chain["step_evidence_id"]] if chain["step_evidence_id"] else []))

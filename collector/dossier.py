@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 _SID_LINE_RE = re.compile(r"^(?P<sid>[^#]+)#L(?P<line>\d+)$")
-_STATUS_LABEL = {"located": "已定位", "partial": "部分定位", "unresolved": "未定位"}
+STATUS_LABEL = {"located": "已定位", "partial": "部分定位", "unresolved": "未定位"}
+_INDEX_LINK_RE = re.compile(r"\]\(([^/\\)]+/[^/\\)]+)/report\.md\)")   # 总目录里的链接：(项目/案卷号)/report.md
 _STATUS_ORDER = ("located", "partial", "unresolved")
 _STATUS_HINT = {"located": "允许进入 P2", "partial": "留在 P1 补证", "unresolved": "留在 P1 补证"}
 _KIND_LABEL = {"user_verdict": "用户裁决", "error_output": "错误产出或行为",
@@ -27,7 +28,9 @@ _CHAIN_LABEL = (("final_verdict_evidence_ids", "最终有效用户裁决"),
                 ("step_evidence_id", "skill 执行步骤"),
                 ("rule_evidence_ids", "当时版本的规则（或缺失约束的检查范围）"))
 _TIMELINE_EXCERPT = 400                 # 时间线里每条证据的正文节选上限
-_EVIDENCE_EXCERPT = 12_000              # 证据段里每条证据的正文上限，超出部分见 case.json
+_CITED_TEXT_CAP = {"user_verdict": 6_000, "skill_rule": 20_000, "error_output": 4_000}
+_EVIDENCE_EXCERPT = 1_500               # 其余被引用的证据（生成动作、skill 步骤、验收）在报告里的正文上限
+_COMPACT_EXCERPT = 160                  # 没被引用的证据在报告里只列这么长；全文在 case.json
 
 
 def _clip(text, limit: int) -> str:
@@ -91,7 +94,26 @@ def _selection_lines(record: dict) -> List[str]:
         lines.append(f"- 读取失败：{join('read_failed')}")
     if record.get("behavior_note"):
         lines.append(f"- 质疑之前的行为记录：{record['behavior_note']}")
+    dropped = record.get("anchors_dropped") or []
+    if dropped:
+        shown = "、".join(f"{a.get('file')}:{a.get('line')}" if isinstance(a, dict) else str(a) for a in dropped)
+        lines.append(f"- 缺陷分析给出的锚点在快照里核对不上（已丢弃）：{shown}")
     return lines
+
+
+def _cited_ids(case: dict) -> set:
+    """调查结果引用到的证据编号：裁决、取代关系、时间线、根因链、并案依据。"""
+    root = case["root_cause"]
+    ids = set(case["final_verdict_evidence_ids"]) | set(case["timeline_evidence_ids"])
+    ids |= set(case.get("merge_evidence_ids") or [])
+    for pair in case.get("superseded_verdicts") or []:
+        ids |= {pair.get("evidence_id"), pair.get("superseded_by")}
+    for field in ("output_evidence_ids", "action_evidence_ids", "rule_evidence_ids"):
+        ids |= set(root.get(field) or [])
+    ids.discard(None)
+    if root.get("step_evidence_id"):
+        ids.add(root["step_evidence_id"])
+    return ids
 
 
 def _render_report(case: dict, catalog: List[dict]) -> str:
@@ -101,7 +123,7 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
     version = case["skill_version"]
     lines = [f"# {case['title'] or '（无标题）'}", "",
              f"- 案卷：`{case['case_id']}`　项目：`{case['project']}`",
-             f"- 根因状态：**{_STATUS_LABEL.get(status, status)}**（`{status}`，{_STATUS_HINT.get(status, '')}）",
+             f"- 根因状态：**{STATUS_LABEL.get(status, status)}**（`{status}`，{_STATUS_HINT.get(status, '')}）",
              f"- 严重度：{_SEVERITY_LABEL.get(case['severity'], case['severity'])}",
              f"- 根因类别：{_CAUSE_LABEL.get(case['cause_category'], '（未判定）')}",
              f"- 当时 skill 版本：tier {version.get('tier')}：`{version.get('value')}`（{version.get('note')}）",
@@ -168,13 +190,25 @@ def _render_report(case: dict, catalog: List[dict]) -> str:
     lines += [f"- {text}" for text in adjustments] or ["（无）"]
     lines.append("")
 
+    # 证据段：调查结果引用到的证据给正文（规则、裁决、错误产出给得更长），没引用到的只列编号、出处
+    # 和开头一小段。一次回合里几十个工具调用都是候选，全展开会让报告没法读；全文都在 case.json 里。
     lines += ["## 证据", ""]
+    cited, shown = _cited_ids(case), {}
     for item in catalog or []:
         kind = _KIND_LABEL.get(item.get("kind"), item.get("kind"))
         basis = f"　依据：{item.get('basis')}" if item.get("basis") else ""
+        note = "" if item.get("id") in cited else "　（本案调查结果没有引用，只列开头）"
         lines.append(f"- **{item.get('id')}**　{kind}　来源：{item.get('source')}　"
-                     f"定位：`{item.get('locator')}`{basis}")
-        lines += _quote(_clip(item.get("text"), _EVIDENCE_EXCERPT), "  ")
+                     f"定位：`{item.get('locator')}`{basis}{note}")
+        text = (item.get("text") or "").strip()
+        locator = item.get("locator")
+        if item.get("id") not in cited:
+            lines.append("  " + _clip(text, _COMPACT_EXCERPT))
+        elif kind == "生成动作" and locator in shown:
+            lines.append(f"  （正文与 `{shown[locator]}` 相同）")
+        else:
+            lines += _quote(_clip(text, _CITED_TEXT_CAP.get(item.get("kind"), _EVIDENCE_EXCERPT)), "  ")
+            shown[locator] = item.get("id")
     if case.get("selection"):
         lines += ["", "### 选材记录", ""]
         for record in case["selection"]:
@@ -267,7 +301,7 @@ def write_case_index(cases: List[dict], out_root: Path) -> Path:
     for project in sorted({str(case.get("project")) for case in cases}):
         lines += ["", f"## {project}"]
         for status in _STATUS_ORDER:
-            lines += ["", f"### {_STATUS_LABEL[status]}（{_STATUS_HINT[status]}）", ""]
+            lines += ["", f"### {STATUS_LABEL[status]}（{_STATUS_HINT[status]}）", ""]
             group = [case for case in cases
                      if str(case.get("project")) == project
                      and (case.get("root_cause") or {}).get("status") == status]
@@ -311,9 +345,19 @@ def _chain_intact(case: dict) -> bool:
 
 
 def p2_eligible_cases(cases_root: Path) -> List[dict]:
-    """P2 素材包的唯一案卷入口：只返回根因已定位、且证据链每一环都能在本案证据里核对到的案卷。"""
+    """P2 素材包的唯一案卷入口：只返回根因已定位、且证据链每一环都能在本案证据里核对到的案卷。
+
+    只认 root_cause.status 和必需证据引用，不认额外的布尔字段。
+    只看最近一次 distill 写进 index.md 的案卷：材料变化后已经不在总目录里的旧案卷目录，
+    即使 case.json 还写着 located，也不放行。
+    """
     out = []
-    for path in sorted(Path(cases_root).glob("*/*/case.json")):
+    try:
+        index = (Path(cases_root) / "index.md").read_text(encoding="utf-8")
+    except OSError:
+        return out
+    for match in _INDEX_LINK_RE.finditer(index):
+        path = Path(cases_root) / match.group(1) / "case.json"
         try:
             case = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, ValueError):

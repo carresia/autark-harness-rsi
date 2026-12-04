@@ -165,6 +165,7 @@ def test_p2_entry_returns_only_located_with_verifiable_chain(tmp_path):
     thin = [x for x in _case_catalog() if x["kind"] in ("user_verdict", "error_output")]
     cases.append(_build(tmp_path, investigation=_investigation(thin, _located()), case_id="c-unresolved")[1])
     root = tmp_path / "cases"
+    write_case_index(cases, root)
     assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
 
     path = root / "proj-a" / "c-located" / "case.json"
@@ -181,6 +182,14 @@ def test_p2_entry_returns_only_located_with_verifiable_chain(tmp_path):
     assert p2_eligible_cases(root) == []
 
     path.write_text(original, encoding="utf-8")                 # 补齐证据并复核后才恢复
+    assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
+
+    # 上一次运行留下的旧案卷目录（已经不在总目录里）：case.json 还写着 located 也不放行
+    stale = json.loads(original)
+    stale["case_id"] = "c-stale"
+    stale_dir = root / "proj-a" / "c-stale"
+    stale_dir.mkdir()
+    (stale_dir / "case.json").write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
     assert [c["case_id"] for c in p2_eligible_cases(root)] == ["c-located"]
 
 
@@ -274,3 +283,19 @@ def test_root_cause_section_lists_each_link_with_its_evidence(tmp_path):
     # 调查起因里被取代的早期决定要标明，不能读起来像仍然有效的要求
     origin = report[report.index("## 调查起因"):report.index("## 调查经过")]
     assert "已被后来的裁决取代" in origin
+
+
+def test_report_shows_cited_evidence_in_full_and_the_rest_compactly(tmp_path):
+    # 根因链引用到的证据给全文；没引用的只列编号和出处——一次回合里几十个工具调用不能把报告撑到没法读。
+    # 全文仍在 case.json 里。
+    noise = [{"id": f"E-noise{n}", "kind": "generation_action", "source": "归档会话",
+              "locator": f"{S}#L{900 + n}", "text": "Bash " + "z" * 3_000,
+              "session_id": S, "line_no": 900 + n} for n in range(30)]
+    catalog = _case_catalog() + noise
+    out, case, report = _build(tmp_path, catalog=catalog)
+    cited = report[report.index("## 证据"):report.index("### 选材记录")]
+    assert "把最近删除内容的 md5 当键缓存 10 分钟" in cited          # 被引用的裁决：全文
+    assert "z" * 3_000 not in cited
+    assert cited.count("E-noise") == 30 and len(cited) < 14_000
+    stored = {e["id"]: e["text"] for e in case["evidence"]}
+    assert stored["E-noise0"] == "Bash " + "z" * 3_000

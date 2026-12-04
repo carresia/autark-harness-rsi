@@ -1,4 +1,7 @@
 import json
+
+import pytest
+
 from collector.llm import AnalysisCache, analyze_packet
 
 class FakeClient:
@@ -76,3 +79,31 @@ def test_cache_get_without_prompt_uses_hash_only(tmp_path):
     assert cache.get("h1") == {"a": 1}                    # 不传 prompt：按 hash 直接给出
     assert cache.get("h1", prompt="别的提示词") is None     # 传了 prompt 但指纹不符：不命中
     assert cache.get("h1", prompt="任意提示词") == {"a": 1}  # 指纹相符：命中
+
+
+def test_analysis_cache_writes_prefixed_key_and_reloads(tmp_path):
+    # 缓存键按用途加前缀：缺陷分析、并案、根因调查不会共用同一个键；换进程重载后仍命中
+    from collector.llm import ANALYSIS_PREFIX
+    cache = AnalysisCache(tmp_path)
+    pkt = {"hash": "h9", "session_id": "s1", "text": "x"}
+    analyze_packet(pkt, FakeClient(OK_JSON), cache)
+    rows = [json.loads(line) for line in cache.path.read_text(encoding="utf-8").splitlines()]
+    assert [row["hash"] for row in rows] == [f"{ANALYSIS_PREFIX}:h9"]
+    assert analyze_packet(pkt, FakeClient(OK_JSON), AnalysisCache(tmp_path))["acknowledged"] is True
+
+
+def test_analysis_cache_still_reads_legacy_unprefixed_rows(tmp_path):
+    # 实施前写入的分析缓存行没有前缀：提示词指纹一致时照样命中，已有分析不必全部重跑
+    from collector.discover import render_prompt
+    pkt = {"hash": "h8", "session_id": "s1", "text": "x"}
+    legacy = {"acknowledged": True, "is_defect": True, "legacy": True}
+    (tmp_path / "analysis-cache.jsonl").write_text(json.dumps(
+        {"hash": "h8", "prompt_fp": AnalysisCache.fingerprint(render_prompt(pkt)), "response": legacy}) + "\n")
+    class ShouldNotBeCalled:
+        def chat(self, messages):
+            raise AssertionError("旧缓存行命中时不应调用模型")
+    assert analyze_packet(pkt, ShouldNotBeCalled(), AnalysisCache(tmp_path))["legacy"] is True
+    # 指纹不符的旧行不算命中
+    (tmp_path / "analysis-cache.jsonl").write_text(json.dumps(
+        {"hash": "h8", "prompt_fp": "stale", "response": legacy}) + "\n")
+    assert "legacy" not in analyze_packet(pkt, FakeClient(OK_JSON), AnalysisCache(tmp_path))
