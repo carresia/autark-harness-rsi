@@ -8,11 +8,11 @@ from typing import List, Optional
 
 from collector.archive import ArchiveError, WorkdirStats, archive_workdir
 from collector.artifacts import SnapshotError, snapshot_artifacts
-from collector.card import CardError, load_card
+from collector.card import CardError, load_card, skill_names
 from collector.evidence import read_snapshot_lines
 from collector.fingerprint import resolve_fingerprint
-from collector.rules import load_historical_rules
-from collector.scope import discover_workdirs, since_cutoff, sessions_in_scope
+from collector.rules import _BASE_DIR_RE, load_historical_rules
+from collector.scope import discover_workdirs, read_session_cwd, since_cutoff, sessions_in_scope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -111,7 +111,68 @@ def _attach_anchors(packet: dict, proposal: dict, artifacts_root: Path) -> None:
         packet["evidence"]["anchors_dropped"] = dropped
 
 
-def _session_rules(card, events: List[dict]) -> tuple:
+def _attach_collector_evidence(packet, session_file, archive_root, artifacts_root, card):
+    from collector.evidence_collection import collect_candidate_evidence
+
+    root = packet.get("artifact_root")
+    project = packet["project"]
+    cwd = read_session_cwd(session_file)
+    if not cwd or (card.workdirs and Path(cwd) not in card.workdirs):
+        return
+    scope = {"project": project, "workdirs": [cwd], "artifact_root": root,
+             "entry": {"session_id": packet["session_id"], "line": packet["line_no"]},
+             "skills": skill_names(card.skill)}
+    packet["collector_scope"] = scope
+    if not root:
+        return
+    candidates = {}
+    for anchor in [*packet["anchors"], *packet["evidence"].get("quote_hits", [])]:
+        source = anchor.get("file") or anchor.get("path")
+        got = read_snapshot_lines(artifacts_root, source, anchor["line"], project=project)
+        if not got or not got["file"].is_relative_to(artifacts_root / project / root):
+            continue
+        path = got["file"].relative_to(artifacts_root / project).as_posix()
+        line = next(row.split("|", 1)[1].strip() for row in got["text"].splitlines()
+                    if row.startswith("→ "))
+        if not line:
+            continue
+        term = anchor.get("quote") or anchor.get("note")
+        terms = candidates.setdefault((path, got["line"]), [])
+        term = term if term and isinstance(term, str) and term in line else line
+        if term not in terms:
+            terms.append(term)
+    for (path, line), terms in candidates.items():
+        candidate = {"name": terms[0], "terms": terms, "file": path, "line": line}
+        request = dict(scope, candidate=candidate)
+        pack = collect_candidate_evidence(request, archive_root, artifacts_root)
+        packet.setdefault("collector_evidence", []).extend(pack["evidence"])
+        packet["evidence"].setdefault("collector_runs", []).append({
+            "candidate": candidate, "artifact_links": pack["selection"].get("artifact_links", []),
+            "upstream_writes": pack["selection"].get("upstream_writes", []), "gaps": pack["gaps"], "budget": pack["selection"].get("budget"),
+            "evidence_ids": [item["id"] for item in pack["evidence"]]})
+
+
+def _case_searches(packets, archive_root, artifacts_root, searches):
+    from collector.evidence_collection import collect_followup_searches
+
+    items, receipts = {}, []
+    for packet in packets:
+        scope = packet.get("collector_scope")
+        if not scope:
+            receipts.append({"status": "unavailable", "detail": "archive workdir unavailable",
+                             "session_id": packet["session_id"]})
+            continue
+        candidates = [run["candidate"] for run in packet["evidence"].get("collector_runs", [])]
+        for candidate in candidates or [None]:
+            evidence, logs = collect_followup_searches(searches, dict(scope, candidate=candidate),
+                                                      archive_root, artifacts_root)
+            items.update((e["id"], e) for e in evidence)
+            for log in logs:
+                receipts.append(dict(log, entry=scope["entry"], candidate=candidate))
+    return list(items.values()), receipts
+
+
+def _session_rules(card, events: List[dict], project_invokes=()) -> tuple:
     """一个会话的（版本指纹, 规则文档）。
 
     - 会话运行过对象卡 skill：按它的注入全文（或注入里的发布标记）定版本、取规则。
@@ -123,15 +184,26 @@ def _session_rules(card, events: List[dict]) -> tuple:
     invokes = [e for e in events if e["kind"] == "skill.invoke"]
     start = next((e for e in events if e["kind"] == "session.start"), None)
     first_ts = start["payload"].get("first_ts") if start else None
-    own = [e for e in invokes if e["payload"].get("skill") == card.skill]
+    targets = skill_names(card.skill)
+    own = [e for e in invokes if e["payload"].get("skill") in targets]
+    fingerprint = {"tier": None, "value": None, "note": "未找到唯一的归档注入目录"}
+    rules = []
     if invokes and not own:
-        fingerprint = {
-            "tier": None, "value": None,
-            "note": "会话调用的是 " + "、".join(sorted({str(e["payload"].get("skill")) for e in invokes}))
-                    + f"，没有调用对象卡 skill（{card.skill}）"}
-    else:
-        fingerprint = resolve_fingerprint(card.install, [e["payload"]["text"] for e in own], first_ts)
-    rules = load_historical_rules(card.install, invokes, fingerprint)
+        names = sorted({e["payload"]["skill"] for e in invokes if e["payload"].get("skill")})
+        fingerprint["note"] = f"会话调用的是 {'、'.join(names)}，没有调用对象卡 skill（{card.skill}）"
+    sources = invokes or project_invokes
+    for name in dict.fromkeys([e["payload"].get("skill") for e in invokes] or targets):
+        batch = [e for e in invokes if e["payload"].get("skill") == name]
+        dirs = {Path(match[1]) for e in sources if e["payload"].get("skill") == name
+                and (match := _BASE_DIR_RE.search(e["payload"].get("text", "")))
+                and Path(match[1]).is_absolute()}
+        install = next(iter(dirs)) if len(dirs) == 1 else None
+        fp = fingerprint
+        if install and name in targets:
+            fp = resolve_fingerprint(install, [e["payload"]["text"] for e in batch], first_ts)
+            if len(targets) == 1 or len(own) == 1:
+                fingerprint = fp
+        rules.extend(load_historical_rules(install, batch, fp))
     if not invokes:
         rules = [dict(r, historical=False,
                       note="会话没有运行对象卡 skill；这是事后按版本标记读到的规则，"
@@ -163,6 +235,7 @@ def _distill(args) -> int:
     from collector.discover import collect_packets, judge_packets
     from collector.dossier import STATUS_LABEL, build_case, p2_eligible_cases, write_case_index, write_severe_notices
     from collector.evidence import build_evidence_catalog, build_packet_evidence
+    from collector.evidence_collection import collect_packet_context
     from collector.extract import parse_session_file
     from collector.investigate import group_same_problem, investigate_group
     from collector.rules import declared_artifact_root
@@ -219,17 +292,23 @@ def _distill(args) -> int:
              "select_cache_hits": 0, "analysis_cache_hits": 0, "merge_cache_hits": 0,
              "investigation_cache_hits": 0}
     fingerprints, rules_of, packets = {}, {}, []
+    project_invokes = {}
+    for sid, events in events_of.items():
+        project_invokes.setdefault(project_of[sid], []).extend(
+            e for e in events if e["kind"] == "skill.invoke")
     for sid, f in sorted(session_files.items()):
         events = events_of[sid]
-        fingerprints[sid], rules_of[sid] = _session_rules(card, events)
-        packets.extend(collect_packets(
+        fingerprints[sid], rules_of[sid] = _session_rules(card, events, project_invokes[project_of[sid]])
+        session_packets = collect_packets(
             events, f, artifacts_root=artifacts_root, project=project_of[sid],
             select_client=client, select_cache=select_cache,
             usage=usage, token_limit=config.daily_token_limit, stats=stats,
-            artifact_root=declared_artifact_root(card.artifacts, rules_of[sid])))
+            artifact_root=declared_artifact_root(card.artifacts, rules_of[sid]))
+        collect_packet_context(session_packets, f)
+        packets.extend(session_packets)
     proposals = judge_packets(packets, client, cache,
                               usage=usage, token_limit=config.daily_token_limit,
-                              stats=stats)
+                              stats=stats, legacy_cli=True)
 
     # 3. 并案之前：每条纠偏各自的证据目录（锚点先在快照里核对）
     packet_of = {p["hash"]: p for p in packets}
@@ -239,6 +318,8 @@ def _distill(args) -> int:
         if pkt is None:
             continue
         _attach_anchors(pkt, prop, artifacts_root)
+        if prop.get("established"):
+            _attach_collector_evidence(pkt, session_files[pkt["session_id"]], archive_root, artifacts_root, card)
         evidence_of[prop["hash"]] = build_packet_evidence(
             pkt, all_events, rules_of.get(prop["session_id"]) or [], artifacts_root)
 
@@ -251,8 +332,16 @@ def _distill(args) -> int:
         sid = seed["session_id"]
         rules, fingerprint = _group_rules(group, rules_of, fingerprints)
         catalog = build_evidence_catalog(group, packets, all_events, rules, artifacts_root)
+        members = [packet_of[h] for h in group["proposal_hashes"]]
+        def search_archive(searches):
+            return _case_searches(members, archive_root, artifacts_root, searches)
+        subjects = [{"entry": p["text"], "session_id": p["session_id"], "line": p["line_no"],
+                     "candidates": [run["candidate"] for run in p["evidence"].get("collector_runs", [])]}
+                    for p in members]
         investigation = investigate_group(group, catalog, fingerprint, client, cache,
-                                          usage, config.daily_token_limit, stats)
+                                          usage, config.daily_token_limit, stats, search_archive=search_archive, subjects=subjects)
+        if "followup" in investigation:
+            seed["evidence"]["followup"] = investigation["followup"]
         case_id = f"{sid[:8]}-{group['seed_hash'][:6]}"
         out = build_case(case_id, project_of[sid], investigation, catalog, fingerprint,
                          [_selection_record(packet_of[h]) for h in group["proposal_hashes"]],

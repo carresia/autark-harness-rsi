@@ -62,3 +62,14 @@ def test_discovery_ignores_plain_mentions(tmp_path):
         f.write('{"type": "user", "timestamp": "2026-11-28T11:00:00.000Z", "cwd": "%s", '
                 '"message": {"role": "user", "content": "我们去查 module-design 的日志吧"}}\n' % wd_b)
     assert discover_workdirs(tmp_path, "module-design") == [WD]
+
+
+def test_discovery_uses_any_card_skill_and_ignores_legacy_install(tmp_path):
+    from collector.card import load_card
+    from conftest import write_card
+    projects = tmp_path / "projects"
+    make_session(projects, WD, "second", invoke_skill="beta")
+    make_session(projects, tmp_path / "outside", "third", invoke_skill="gamma")
+    for names in ("beta", "alpha;beta", "alpha  ;  beta"):
+        card = load_card(write_card(tmp_path, skill=names, install=str(tmp_path / "absent")))
+        assert discover_workdirs(projects, card.skill) == [WD]

@@ -15,12 +15,15 @@ class CardError(Exception):
 @dataclass
 class Card:
     skill: str
-    install: Path
     workdirs: Optional[List[Path]] = None
     since: Optional[str] = None
     problems: List[dict] = field(default_factory=list)
     replay_runs: int = 3
     artifacts: Optional[str] = None
+
+
+def skill_names(value: str) -> list[str]:
+    return [name.strip() for name in value.split(";") if name.strip()]
 
 
 def _expand(item: str) -> Path:
@@ -38,9 +41,8 @@ def load_card(path: Path) -> Card:
     if not isinstance(data, dict):
         raise CardError(f"对象卡内容不是键值表: {path}")
 
-    for required in ("skill", "install"):
-        if not data.get(required):
-            raise CardError(f"对象卡缺必填字段 {required}: {path}")
+    if not isinstance(data.get("skill"), str) or not skill_names(data["skill"]):
+        raise CardError(f"对象卡缺必填字段 skill: {path}")
     since = data.get("since")
     if since is not None and since not in VALID_SINCE:
         raise CardError(f"since 只能取 {'/'.join(sorted(VALID_SINCE))}，收到: {since}")
@@ -68,7 +70,6 @@ def load_card(path: Path) -> Card:
 
     return Card(
         skill=str(data["skill"]),
-        install=_expand(str(data["install"])),
         workdirs=[_expand(w) for w in workdirs] if workdirs else None,
         since=since,
         problems=problems or [],

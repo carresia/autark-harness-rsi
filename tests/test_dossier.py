@@ -364,3 +364,16 @@ def test_case_involving_another_skill_is_marked_and_not_released_to_p2(tmp_path)
     assert own["skills"] == []                       # 这个目录里没有记录 skill 调用
     write_case_index([own], tmp_path / "cases")
     assert [c["case_id"] for c in p2_eligible_cases(tmp_path / "cases")] == ["case-own"]
+
+
+def test_located_case_reaches_p2_across_skill_boundary(tmp_path):
+    # 已有完整根因链时，多涉及一个 skill 不能让案卷从 P2 消失。
+    catalog = _case_catalog() + [
+        {"id": "E-peer", "kind": "skill_step", "source": "归档会话",
+         "locator": f"{B}#L3", "text": "调用 skill：peer", "session_id": B,
+         "line_no": 3, "ts": "2026-12-01T01:00:00Z", "signal": "skill.invoke",
+         "skill": "peer"}]
+    _, case, _ = _build(tmp_path, catalog=catalog, target_skill="test-skill")
+    assert case["root_cause"]["status"] == "located"
+    write_case_index([case], tmp_path / "cases")
+    assert [item["case_id"] for item in p2_eligible_cases(tmp_path / "cases")] == [case["case_id"]]

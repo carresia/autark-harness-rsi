@@ -5,3 +5,7 @@ llm:
   base_url: "https://api.deepseek.com"
   model: "deepseek-chat"             # 模型名：deepseek-chat / deepseek-reasoner 等，按需换
   daily_token_limit: 5000000         # 每日 token 上限（输入+输出合计）；缓存命中不消耗
+
+p1_step2_acceptance:
+  min_rejection_rate_pct: 95  # 应退回项中，复核正确退回的最低百分比
+  min_retention_rate_pct: 90  # 应保留项中，复核正确保留的最低百分比

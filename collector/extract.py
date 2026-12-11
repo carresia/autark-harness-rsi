@@ -1,6 +1,7 @@
 """归档 jsonl → 事件抽取（FR-D1）。单遍扫描，判定式以 SPEC CON-3 为准（2026-12-03 实证校准）。"""
 import json
 import re
+from itertools import islice
 from pathlib import Path
 from typing import List, Optional
 
@@ -62,7 +63,7 @@ def _line_text(content) -> Optional[str]:
     return None
 
 
-def parse_session_file(path: Path) -> List[dict]:
+def parse_session_file(path: Path, *, last_line: Optional[int] = None) -> List[dict]:
     events: List[dict] = []
     session_id = path.stem
     start_payload: dict = {}
@@ -77,7 +78,7 @@ def parse_session_file(path: Path) -> List[dict]:
                     yield b
 
     with path.open() as fh:
-        for line_no, line in enumerate(fh, 1):
+        for line_no, line in enumerate(islice(fh, last_line), 1):
             try:
                 o = json.loads(line)
             except (json.JSONDecodeError, ValueError):

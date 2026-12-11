@@ -1,0 +1,21 @@
+{
+  "project": "mechunit-memory",
+  "workdirs": [
+    "/Users/jarlene/project/pre-mechunit/mechunit-memory"
+  ],
+  "entry": {
+    "session_id": "3c4a9860-0962-464a-b064-259782dae459",
+    "line": 311
+  },
+  "candidate": {
+    "name": "version",
+    "terms": [
+      "版本"
+    ],
+    "write": {
+      "session_id": "03662a37-7137-497e-b48b-c6a7a870ed69",
+      "line": 246,
+      "block": 1
+    }
+  }
+}

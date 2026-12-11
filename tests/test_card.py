@@ -9,7 +9,7 @@ def test_load_full_card(tmp_path):
                    replay_runs=5, artifacts=".custom")
     card = load_card(p)
     assert card.skill == "test-skill"
-    assert card.install == Path("~/.claude/skills/test-skill").expanduser()
+    assert not hasattr(card, "install")
     assert card.workdirs == [Path("~/project/a").expanduser(), Path("/tmp/b")]
     assert card.since == "T-7" and card.replay_runs == 5 and card.artifacts == ".custom"
 
@@ -20,8 +20,8 @@ def test_defaults_on_minimal_card(tmp_path):
     assert card.replay_runs == 3 and card.artifacts is None and card.problems == []
 
 
-@pytest.mark.parametrize("missing", ["skill", "install"])
-def test_missing_required_field_raises(tmp_path, missing):
+def test_missing_required_field_raises(tmp_path):
+    missing = "skill"
     full = {"skill": "test-skill", "install": "~/.claude/skills/test-skill"}
     full.pop(missing)
     p = tmp_path / "test-skill.yaml"
@@ -86,3 +86,10 @@ def test_absolute_artifacts_raises(tmp_path):
     # 绝对路径拼 Path 会整体替换：dest==src，rmtree 先删的就是源产物目录
     with pytest.raises(CardError, match="artifacts"):
         load_card(_raw_card(tmp_path, "artifacts: /abs/.pev\n"))
+
+
+def test_archive_injection_supplies_install_location(tmp_path):
+    # 不知道当前安装路径时也能立案，历史路径由归档里的注入记录提供。
+    path = tmp_path / "target.yaml"
+    path.write_text("skill: design\n", encoding="utf-8")
+    assert load_card(path).skill == "design"

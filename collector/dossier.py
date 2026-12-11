@@ -306,6 +306,8 @@ def build_case(case_id: str, project: str, investigation: dict, catalog: List[di
                             key=lambda r: (str(r.get("session_id")), r.get("line_no") or 0,
                                            str(r.get("hash")))),
     }
+    if "step2" in investigation:
+        case["step2"] = investigation["step2"]
     case_dir = Path(out_root) / project / case_id
     case_dir.mkdir(parents=True, exist_ok=True)
     (case_dir / "report.md").write_text(_render_report(case, catalog), encoding="utf-8")

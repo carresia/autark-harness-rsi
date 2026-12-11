@@ -110,10 +110,12 @@ def load_historical_rules(install: Path, invokes: List[dict], fingerprint: dict)
     对应的部署快照 releases/<id>/<skill>，tier 2 用 git 读事发前最后一个提交里的文本，
     tier 3 不读（当前文件指纹说明拿不到历史内容）。任何一步失败都返回空表。
     """
-    install = Path(install).expanduser()
     docs = [d for d in (_injection_doc(inv) for inv in invokes or []) if d]
     if docs:
         return docs
+    if install is None:
+        return []
+    install = Path(install).expanduser()
     tier, value = fingerprint.get("tier"), str(fingerprint.get("value") or "")
     skill = install.name
     if tier == 1:

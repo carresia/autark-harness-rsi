@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Set
 
+from collector.card import skill_names
+
 _SINCE_DAYS = {"T-1": 1, "T-7": 7, "T-30": 30}
 
 
@@ -125,13 +127,14 @@ def read_session_cwd(path: Path) -> Optional[str]:
 
 
 def discover_workdirs(projects_root: Path, skill: str) -> List[Path]:
+    targets = set(skill_names(skill))
     found: List[Path] = []
     for d in sorted(Path(projects_root).iterdir()):
         if not d.is_dir():
             continue
         hit = False
         for session in list_sessions_in_encoded(d):
-            if skill in skill_names_in_session(session):
+            if targets & skill_names_in_session(session):
                 hit = True
                 break
         if not hit:

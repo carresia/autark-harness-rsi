@@ -51,8 +51,8 @@ def test_judge_established_filter(tmp_path):
     class Router:
         def chat(self, m):
             body = m[-1]["content"]
-            return answers["a"] if "x" in body else answers["b"]
-    props = judge_packets(packets, Router(), AnalysisCache(tmp_path))
+            return answers["a"] if "\nx\n" in body else answers["b"]
+    props = judge_packets(packets, Router(), AnalysisCache(tmp_path), legacy_cli=True)
     assert [p["established"] for p in props] == [True, False]
 
 def test_judge_respects_daily_token_limit(tmp_path):
@@ -71,6 +71,8 @@ def test_judge_respects_daily_token_limit(tmp_path):
                           usage=usage, token_limit=5_000_000)
     assert c.calls == 0                                          # 一律不再调用
     assert [p["established"] for p in props] == [False, False]
+    assert [p["entry"]["text"] for p in props] == ["a", "b"]
+    assert all(p["tracking_status"] == "pending" for p in props)
     assert "token" in str(props[0]["response"]) and "限额" in str(props[0]["response"])
 
 def test_collect_packets_literal_path_found_without_calling_model(tmp_path):
@@ -461,3 +463,105 @@ def test_earlier_ask_answers_are_kept_apart_from_the_analysis_prompt(tmp_path):
     assert [a["payload"]["answers"] for a in pkt["earlier_asks"]] == [{"设计深度？": "概要"}]
     without = {k: v for k, v in pkt.items() if k != "earlier_asks"}
     assert pkt["asks"] == [] and render_prompt(pkt) == render_prompt(without)     # 分析提示词一字不差
+
+
+def test_ordinary_question_enters_candidate_analysis(tmp_path):
+    question = "请问 .pev/notes.md 中的两种颜色各表示哪一类记录"
+    path = make_session(tmp_path, WD, "question")
+    add_user_typed(path, question, line_uuid="entry")
+    events = parse_session_file(path)
+    assert [e["payload"]["text"] for e in events if e["kind"] == "user.typed"] == [question]
+    assert correction_tier(question) is None
+    packet, = collect_packets(events, path)
+    assert packet["text"] == question
+    from test_llm import FakeClient
+    client = FakeClient("{}")
+    proposal, = judge_packets([packet], client, AnalysisCache(tmp_path))
+    assert proposal["hash"] == packet["hash"] and client.calls == 1
+
+
+import pytest
+
+
+def candidate_packet(tmp_path, reply="是我把颜色写反了"):
+    path = make_session(tmp_path, WD, "question")
+    add_user_typed(path, "请问 .pev/notes.md 中的两种颜色各表示哪一类记录", line_uuid="entry")
+    if reply:
+        add_assistant(path, [{"type": "text", "text": reply}])
+    doc = tmp_path / "art" / "proj-a" / ".pev" / "notes.md"
+    doc.parent.mkdir(parents=True)
+    doc.write_text("蓝色标签\n绿色标签\n")
+    packet, = collect_packets(parse_session_file(path), path, artifacts_root=tmp_path / "art",
+                              project="proj-a")
+    return packet
+
+
+BLUE = {"name": "蓝色", "terms": ["蓝色标签"], "file": ".pev/notes.md", "line": 1}
+GREEN = {"name": "绿色", "regex": "绿.标签", "file": ".pev/notes.md", "line": 2}
+
+
+@pytest.mark.parametrize("change,reason", [
+    ({}, None), ({"file": "other.md"}, "未选中"), ({"line": 8}, "越界"),
+    ({"line": 1}, "未命中"), ({"regex": "["}, "非法正则")])
+def test_things_keep_each_candidate_or_its_failure(tmp_path, change, reason):
+    from test_llm import FakeClient
+    packet = candidate_packet(tmp_path)
+    other = dict(GREEN, **change)
+    client = FakeClient(json.dumps({"things": [BLUE, other]}))
+    proposal, = judge_packets([packet], client, AnalysisCache(tmp_path))
+    assert client.calls == 1
+    assert proposal["things"] == ([BLUE] if reason else [BLUE, GREEN])
+    assert proposal["entry"]["text"] == packet["text"]
+    if reason:
+        assert proposal["thing_errors"] == [{"thing": other, "reason": reason}]
+
+
+@pytest.mark.parametrize("reply", ["是我写反了", "我的记录正确", None])
+@pytest.mark.parametrize("verdict,body", [
+    ("defect", "要求蓝色表示完成，产物将蓝色标为未开始"),
+    ("explained", "要求蓝色表示完成，产物也将蓝色标为完成"),
+    ("pending", "产物标为完成，需求中缺少颜色定义")])
+def test_tracking_decision_uses_supplied_evidence(tmp_path, reply, verdict, body):
+    packet = candidate_packet(tmp_path, reply)
+    evidence = [{"id": "record", "text": body}]
+    class Model:
+        def chat(self, messages):
+            prompt = messages[-1]["content"]
+            if body in prompt:
+                return json.dumps({"decision": verdict, "refs": ["record"]})
+            return json.dumps({"things": [BLUE], "acknowledged": reply == "是我写反了"})
+    result, = judge_packets([packet], Model(), AnalysisCache(tmp_path),
+                            tracking_evidence={packet["hash"]: evidence})
+    assert result["tracking_status"] == verdict
+    assert result["established"] is (verdict == "defect")
+    assert result["tracking_basis"] == evidence
+
+
+@pytest.mark.parametrize("things", [{}, {"things": []}])
+def test_established_entry_survives_old_cache_and_empty_things(tmp_path, things):
+    packet = candidate_packet(tmp_path)
+    cache = AnalysisCache(tmp_path)
+    from collector.discover import render_prompt
+    prompt = render_prompt(packet)
+    old_prompt = "\n".join(line for line in prompt.split("\n") if not line.startswith("- things："))
+    cache.put("analysis:" + packet["hash"], {"acknowledged": True, "is_defect": True}, prompt=old_prompt)
+    cache = AnalysisCache(tmp_path)
+    evidence = [{"id": "r", "text": "产物颜色与指定颜色相反"}]
+    class Model:
+        def chat(self, messages):
+            if evidence[0]["text"] in messages[-1]["content"]:
+                return json.dumps({"decision": "defect", "refs": ["r"]})
+            return json.dumps(things)
+    result, = judge_packets([packet], Model(), cache, tracking_evidence={packet["hash"]: evidence})
+    assert result["established"] and result["entry"]["text"] == packet["text"]
+    assert result["thing_errors"] == [{"reason": "没有认出具体问题"}]
+
+
+def test_unknown_tracking_reference_keeps_entry_pending(tmp_path):
+    from test_llm import FakeClient
+    packet = candidate_packet(tmp_path)
+    client = FakeClient('{"decision":"defect","refs":["invented"],"things":[]}')
+    result, = judge_packets([packet], client, AnalysisCache(tmp_path),
+                            tracking_evidence={packet["hash"]: [{"id": "real", "text": "已存档"}]})
+    assert result["tracking_status"] == "pending" and not result["established"]
+    assert result["tracking_basis"] == [] and result["entry"]["text"] == packet["text"]

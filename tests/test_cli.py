@@ -49,10 +49,10 @@ def test_since_override_excludes_old_sessions(tmp_path, capsys):
 
 def test_card_error_returns_1(tmp_path, capsys):
     targets = tmp_path / "t"; targets.mkdir()
-    (targets / "bad.yaml").write_text("skill: bad\n")             # 缺 install
+    (targets / "bad.yaml").write_text("install: /unused\n")
     rc = main(["collect", "--skill", "bad", "--projects-root", str(tmp_path),
                "--targets-dir", str(targets), "--data-dir", str(tmp_path / "d")])
-    assert rc == 1 and "install" in capsys.readouterr().err
+    assert rc == 1 and "skill" in capsys.readouterr().err
 
 
 def test_duplicate_basename_workdirs_error_before_any_archive(tmp_path, capsys):
@@ -180,6 +180,8 @@ class FakeModel:
             shared = [i for i, k in a.items() if k == "error_output" and b.get(i) == "error_output"]
             return _json.dumps({"same_problem": bool(shared and self.merge_same_problem),
                                 "evidence_ids": shared[:1], "reason": "同一处错误产出"}, ensure_ascii=False)
+        if "【已有定位】" in prompt:
+            return _json.dumps({"searches": [], "reason": "当前材料足够作答"})
         assert "根因调查员" in prompt, prompt[:60]
         if self.investigation is not None:
             return self.investigation
@@ -238,7 +240,7 @@ def test_distill_writes_report_case_and_index_then_idempotent(tmp_path, capsys):
     model = FakeModel()
     rc, out, data = _run(tmp_path, model, capsys=capsys, sessions={"s1": _rich_session("s1")})
     assert rc == 0 and "立案 1 案" in out
-    assert "LLM 调用 2 次（选材 0 次，分析 1 次，并案 0 次，根因调查 1 次" in out
+    assert "LLM 调用 3 次（选材 0 次，分析 1 次，并案 0 次，根因调查 2 次" in out
     assert "当日已用 0/5000000" in out
     cases = data / "cases"
     assert sorted(p.name for p in cases.iterdir()) == ["index.md", "proj-a"]
@@ -252,7 +254,7 @@ def test_distill_writes_report_case_and_index_then_idempotent(tmp_path, capsys):
 
     rc2, out2, _ = _run(tmp_path, FakeModel(), capsys=capsys)
     assert rc2 == 0 and "LLM 调用 0 次" in out2 and "事件新增 0" in out2
-    assert "缓存命中：选材 0 次，分析 1 次，并案 0 次，根因调查 1 次" in out2
+    assert "缓存命中：选材 0 次，分析 1 次，并案 0 次，根因调查 2 次" in out2
     assert _all_bytes(cases) == _all_bytes(data / "cases")
     before = _all_bytes(cases)
     _run(tmp_path, FakeModel(), capsys=capsys)
@@ -277,7 +279,7 @@ def test_distill_changed_material_reanalyses_and_rewrites_report(tmp_path, capsy
 
     doc.write_text("# M1\n新正文——必须重新分析\n")
     rc2, out2, _ = _run(tmp_path, model, capsys=capsys)
-    assert rc2 == 0 and "LLM 调用 2 次（选材 0 次，分析 1 次，并案 0 次，根因调查 1 次" in out2
+    assert rc2 == 0 and "LLM 调用 3 次（选材 0 次，分析 1 次，并案 0 次，根因调查 2 次" in out2
     text_now = report.read_text(encoding="utf-8")
     assert "新正文——必须重新分析" in text_now and "旧正文" not in text_now
 
@@ -327,7 +329,7 @@ def test_distill_investigation_cache_hit_ignores_daily_limit(tmp_path, capsys):
     from collector.llm import UsageTracker
     UsageTracker(tmp_path / "d").record_tokens(5_000_000)
     rc, out, data = _run(tmp_path, FakeModel(), capsys=capsys)
-    assert rc == 0 and "LLM 调用 0 次" in out and "根因调查 1 次" in out.split("缓存命中")[1]
+    assert rc == 0 and "LLM 调用 0 次" in out and "根因调查 2 次" in out.split("缓存命中")[1]
     (case_dir,) = (data / "cases" / "proj-a").iterdir()
     assert _json.loads((case_dir / "case.json").read_text(encoding="utf-8"))["root_cause"]["status"] == "located"
 
@@ -389,11 +391,11 @@ def test_distill_reanalyze_forces_analysis_and_investigation_not_selection(tmp_p
         d.parent.mkdir(parents=True)
         d.write_text(f"# {mid}\n正文\n")
     rc, out, _ = _run(tmp_path, model, capsys=capsys)
-    assert rc == 0 and "LLM 调用 3 次（选材 1 次，分析 1 次，并案 0 次，根因调查 1 次" in out
+    assert rc == 0 and "LLM 调用 4 次（选材 1 次，分析 1 次，并案 0 次，根因调查 2 次" in out
     rc, out, _ = _run(tmp_path, model, capsys=capsys)
-    assert "LLM 调用 0 次" in out and "缓存命中：选材 1 次，分析 1 次，并案 0 次，根因调查 1 次" in out
+    assert "LLM 调用 0 次" in out and "缓存命中：选材 1 次，分析 1 次，并案 0 次，根因调查 2 次" in out
     rc, out, _ = _run(tmp_path, model, "--reanalyze", capsys=capsys)
-    assert rc == 0 and "LLM 调用 2 次（选材 0 次，分析 1 次，并案 0 次，根因调查 1 次" in out
+    assert rc == 0 and "LLM 调用 3 次（选材 0 次，分析 1 次，并案 0 次，根因调查 2 次" in out
     assert "缓存命中：选材 1 次，分析 0 次，并案 0 次，根因调查 0 次" in out
 
 
@@ -493,10 +495,12 @@ def test_rules_read_for_a_session_that_never_ran_the_skill_are_not_the_incident_
                     "commit", "-q", "-m", "c1"], check=True, capture_output=True,
                    env={"GIT_AUTHOR_DATE": "2026-11-01T00:00:00Z",                 # 提交时间固定，不依赖运行测试的日期
                         "GIT_COMMITTER_DATE": "2026-11-01T00:00:00Z", "PATH": "/usr/bin:/bin"})
-    card = Card(skill="test-skill", install=repo)
+    card = Card(skill="test-skill")
+    other = {"kind": "skill.invoke", "session_id": "other", "payload": {
+        "skill": card.skill, "text": f"Base directory for this skill: {repo}\n\n其他会话规则"}}
     start = {"kind": "session.start", "payload": {"first_ts": "2026-12-01T00:00:00Z"}}
 
-    fp, rules = _session_rules(card, [start])
+    fp, rules = _session_rules(card, [start], [other])
     assert fp["tier"] == 2 and [r["path"] for r in rules] == ["SKILL.md"]     # 安装目录本身是仓库根
     assert rules[0]["historical"] is False
     assert "没有运行对象卡 skill" in rules[0]["note"]
@@ -507,3 +511,81 @@ def test_rules_read_for_a_session_that_never_ran_the_skill_are_not_the_incident_
         "text": "Base directory for this skill: /x/test-skill\n\n# Test Skill\n\n当时规则"}}
     fp, rules = _session_rules(card, [start, invoke])
     assert rules[0]["historical"] is True and "note" not in rules[0]
+
+
+def test_distill_delivers_archived_context_to_investigation_and_p2(tmp_path, capsys):
+    from collector.dossier import p2_eligible_cases
+
+    path = ".pev/r1/module/output/M1/design.json"
+    term = "删除栅栏"
+    lines = _rich_session("writer", correction=f"不需要过度防御！！为什么加入“{term}”？")
+    # The requirement uses a different term. Only the claim's C03 reference links them.
+    body = _json.dumps({"evidence": [{"claim": term, "evidence": "采用需求 C03"}]}, ensure_ascii=False)
+    lines[3]["message"]["content"][1]["input"] = {"file_path": path, "content": body}
+    lines[3:3] = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read",
+         "id": "read", "input": {"file_path": "prd.md"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "read",
+         "content": "37\tC03 删除须再次确认"}]}},
+        {"type": "user", "isMeta": True, "origin": {"handbackReportText": term + "的评审原文"},
+         "message": {"content": "评审已转发"}},
+        {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "写入前的相邻记录"}]}},
+    ]
+    write_card(tmp_path / "t", workdirs=[WD], artifacts=".pev")
+    _seed(tmp_path / "d", {"writer": lines})
+    doc = tmp_path / "d" / "artifacts" / "proj-a" / path
+    doc.parent.mkdir(parents=True)
+    doc.write_text(body)
+    model = FakeModel(analysis=_json.dumps({"acknowledged": True, "is_defect": True,
+        "severity": "high", "summary": "s", "anchors": [{"file": path, "line": 1, "note": term}]}))
+    rc, _, data = _run(tmp_path, model, capsys=capsys)
+    assert rc == 0
+    [case] = p2_eligible_cases(data / "cases")
+    evidence = case["evidence"]
+    run = case["selection"][0]["collector_runs"][0]
+    assert set(run["evidence_ids"]) <= {item["id"] for item in evidence}
+    assert any(e["kind"] == "anchor" for e in evidence if e["id"] in run["evidence_ids"])
+    assert any(e.get("claim") == term and "C03" in e["basis"] for e in evidence)
+    assert any(e.get("document_line") == 37 and e["text"] == "C03 删除须再次确认" for e in evidence)
+    assert any(e["kind"] == "thinking" and e["text"] == "写入前的相邻记录" for e in evidence)
+    assert any(e["locator"].endswith("/origin/handbackReportText") for e in evidence)
+    assert any("事故分析员" in p and "的评审原文" in p for p in model.calls)
+    assert any("根因调查员" in p and "C03 删除须再次确认" in p for p in model.calls)
+
+
+@pytest.mark.parametrize("needs_validation", [False, True])
+def test_distill_returns_scoped_search_receipts_to_model_and_case(tmp_path, capsys, needs_validation):
+    class SearchingModel(FakeModel):
+        def chat(self, messages):
+            prompt = messages[-1]["content"]
+            if needs_validation and "【已有定位】" in prompt and "上一份回答缺少" not in prompt:
+                self.calls.append(prompt)
+                return _json.dumps({"root_cause": {"status": "partial", "missing_evidence": ["上游字段待查"]}})
+            if "【已有定位】" in prompt:
+                self.calls.append(prompt)
+                return _json.dumps({"searches": [
+                    {"scope": "artifacts", "terms": ["TransitKey"], "purpose": "查上游字段"},
+                    {"scope": "artifacts", "terms": ["UnseenIdentifier"], "purpose": "核对零命中"},
+                    {"scope": "session", "session_id": "../other", "terms": ["x"], "purpose": "未知会话"}]})
+            return super().chat(messages)
+
+    write_card(tmp_path / "t", workdirs=[WD], artifacts=".pev")
+    _seed(tmp_path / "d", {"writer": _rich_session("writer")})
+    folder = tmp_path / "d/artifacts/proj-a/.pev"
+    folder.mkdir(parents=True)
+    (folder / "trace.md").write_text("书面依据 TransitKey#910")
+    model = SearchingModel()
+    rc, _, data = _run(tmp_path, model, capsys=capsys)
+    assert rc == 0
+    case = _json.loads(next((data / "cases").rglob("case.json")).read_text())
+    followup = case["selection"][0]["followup"]
+    hit, empty, invalid = followup["results"]
+    assert hit["status"] == "complete" and hit["hit_count"] == 1
+    assert empty["status"] == "complete" and empty["hit_count"] == 0
+    assert invalid["status"] == "unavailable"
+    assert set(followup["added_evidence_ids"]) == set(hit["evidence_ids"])
+    assert any("【补查执行结果】" in p and "书面依据 TransitKey#910" in p for p in model.calls)
+    assert any(e["id"] in hit["evidence_ids"] and "trace.md" in e["locator"] for e in case["evidence"])
+    again = SearchingModel()
+    _run(tmp_path, again, capsys=capsys)
+    assert not again.calls

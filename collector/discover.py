@@ -30,6 +30,7 @@ PROMPT_TEMPLATE = """你是"个人 skill 进化平台"的事故分析员。下�
 - severity："severe"（用户用了骂人/强烈不满词）或 "normal"。
 - summary（一句话，中文）：这是什么问题。
 - anchors：错误产出所在的文件与行号——**行号从【产物文件内容】的行号前缀里数**，内容里没有的不要编。没有任何产物文件内容时，anchors 留空数组，在 summary 里说清错在用户原话还是助手的哪个动作。
+- things：逐项列出涉及的对象，每项给 name、terms（非空词表）或 regex、选中产物的 file 和命中行 line。
 - verdict_quotes：用户原话中最能代表最终裁决的句子（1~3 条，必须逐字摘自用户原话，不许改写）。
 
 【材料】
@@ -89,6 +90,10 @@ def render_prompt(packet: dict) -> str:
         json.dumps(a.get("payload", {}), ensure_ascii=False) for a in packet.get("asks") or []
     ) or "（无）"
     behavior = packet.get("behavior_text") or "（本会话内没有——质疑发生在会话开头，或指向别的会话）"
+    context = [item for item in packet.get("collector_evidence", []) if item["kind"] != "entry"]
+    if context:
+        from collector.investigate import render_archive_context
+        behavior += "\n【归档回查原文】\n" + render_archive_context(context)
     note = packet.get("behavior_note") or "无更早行为"
     origin = packet.get("quote_origin") or "用户当次发言本身"
     return PROMPT_TEMPLATE.format(severity=packet.get("severity", "normal"),
@@ -618,6 +623,12 @@ def collect_packets(events: List[dict], session_path: Path,
     typed_lines = sorted(e["payload"].get("line_no", 0) for e in events
                          if e["kind"] == "user.typed")
     corrections = [e for e in events if e["kind"] == "user.correction"]
+    correction_lines = {e["payload"]["line_no"] for e in corrections}
+    ordinary_questions = [e for e in events if e["kind"] == "user.typed"
+                          and e["payload"]["line_no"] not in correction_lines
+                          and re.search(r"请问|能否|是否|为何|哪[个些类种]|[吗呢][。！! ]*$",
+                                        e["payload"]["text"])]
+    corrections = sorted(corrections + ordinary_questions, key=lambda e: e["payload"]["line_no"])
     proj = project or session_path.parent.name
     root = _normalize_root(artifact_root)
     scan = artifacts_root is not None and root is not None
@@ -661,7 +672,7 @@ def collect_packets(events: List[dict], session_path: Path,
         h = hashlib.md5(f"{corr['session_id']}\0{ln}\0{p['text']}".encode("utf-8")).hexdigest()
         packets.append({
             "hash": h, "session_id": corr["session_id"], "line_no": ln,
-            "ts": corr.get("ts"), "severity": p["severity"], "text": p["text"],
+            "ts": corr.get("ts"), "severity": p.get("severity", "normal"), "text": p["text"],
             "replies": replies, "files": files, "asks": asks,
             "file_contents": file_contents,
             "behavior_text": behavior_text, "behavior_note": behavior_note,
@@ -674,8 +685,66 @@ def collect_packets(events: List[dict], session_path: Path,
     return packets
 
 
+def _thing_error(thing, documents):
+    if not isinstance(thing, dict) or not isinstance(thing.get("name"), str) or not thing["name"].strip():
+        return "缺少对象名称"
+    path, line = thing.get("file"), thing.get("line")
+    if not isinstance(path, str) or path not in documents:
+        return "未选中"
+    rows = documents[path].split("\n")
+    if type(line) is not int or not 1 <= line <= len(rows):
+        return "越界"
+    text = rows[line - 1].partition("|")[2]
+    if "regex" in thing:
+        try:
+            pattern = thing["regex"]
+            if not isinstance(pattern, str) or not pattern:
+                return "非法正则"
+            matched = re.search(pattern, text)
+        except re.error:
+            return "非法正则"
+    else:
+        terms = thing.get("terms")
+        if not isinstance(terms, list) or not terms or not all(isinstance(t, str) and t.strip() for t in terms):
+            return "无有效检索词"
+        matched = any(term in text for term in terms)
+    return None if matched else "未命中"
+
+
+def _tracking_decision(proposal, evidence, client, cache, usage, token_limit):
+    pending = {"established": False, "tracking_status": "pending", "tracking_basis": []}
+    if not evidence:
+        return pending
+    prompt = ("根据追踪材料判断入口：证实 skill 缺陷为 defect，符合需求为 explained，"
+              "材料不足为 pending。忽略助手是否认错。只返回 JSON，decision 表示判断，"
+              "refs 列出支持判断的材料 id。\n" + json.dumps({
+                  "entry": proposal["entry"], "things": proposal["things"],
+                  "selection": proposal["evidence"], "records": evidence}, ensure_ascii=False))
+    key = "tracking:" + proposal["hash"]
+    answer = cache.get(key, prompt=prompt)
+    if answer is None:
+        if usage is not None and usage.tokens_today() >= token_limit:
+            return dict(pending, tracking_reason="超出当日 token 限额")
+        try:
+            answer = json.loads(client.chat([{"role": "user", "content": prompt}]))
+        except (ValueError, RuntimeError, OSError) as exc:
+            return dict(pending, tracking_reason=str(exc))
+        if isinstance(answer, dict):
+            cache.put(key, answer, prompt=prompt)
+    if not isinstance(answer, dict):
+        return dict(pending, tracking_reason="判断格式错误")
+    refs, decision = answer.get("refs"), answer.get("decision")
+    by_id = {item["id"]: item for item in evidence}
+    if (decision not in ("defect", "explained", "pending") or not isinstance(refs, list)
+            or not refs or not all(isinstance(ref, str) and ref in by_id for ref in refs)):
+        return dict(pending, tracking_reason="判断或追踪证据引用无效")
+    return {"established": decision == "defect", "tracking_status": decision,
+            "tracking_basis": [by_id[ref] for ref in refs]}
+
+
 def judge_packets(packets: List[dict], client, cache, usage=None,
-                  token_limit: int = 5_000_000, stats=None) -> List[dict]:
+                  token_limit: int = 5_000_000, stats=None, *, tracking_evidence=None,
+                  legacy_cli=False) -> List[dict]:
     """逐包判断；usage 提供时遵守每日 token 限额。stats 给出时累计实际调用与缓存命中。"""
     from collector.llm import analyze_packet, cached_analysis
     proposals = []
@@ -684,19 +753,34 @@ def judge_packets(packets: List[dict], client, cache, usage=None,
         if cached and stats is not None:
             stats["analysis_cache_hits"] = stats.get("analysis_cache_hits", 0) + 1
         if not cached and usage is not None and usage.tokens_today() >= token_limit:
-            proposals.append({"hash": pkt["hash"], "session_id": pkt["session_id"],
-                              "severity": pkt["severity"],
-                              "response": {"error": f"超出当日 token 限额（已用 {usage.tokens_today()}/{token_limit}），"
-                                                     "明日再析或调大 config.yaml 的 daily_token_limit"},
-                              "established": False, "evidence": pkt.get("evidence")})
-            continue
-        if not cached and stats is not None:
-            stats["analysis_calls"] = stats.get("analysis_calls", 0) + 1
-        response = analyze_packet(pkt, client, cache)
-        established = (isinstance(response, dict)
+            response = {"error": f"超出当日 token 限额（已用 {usage.tokens_today()}/{token_limit}），"
+                                 "明日再析或调大 config.yaml 的 daily_token_limit"}
+        else:
+            if not cached and stats is not None:
+                stats["analysis_calls"] = stats.get("analysis_calls", 0) + 1
+            response = analyze_packet(pkt, client, cache)
+        established = (legacy_cli and isinstance(response, dict)
                        and response.get("acknowledged") is True
                        and response.get("is_defect") is True)
+        documents = {doc["path"]: doc["content"] for doc in pkt.get("file_contents", [])}
+        things, errors = [], []
+        raw = response.get("things")
+        if not isinstance(raw, list) or not raw:
+            errors.append({"reason": "没有认出具体问题"})
+        else:
+            for thing in raw:
+                reason = _thing_error(thing, documents)
+                if reason:
+                    errors.append({"thing": thing, "reason": reason})
+                else:
+                    things.append(thing)
         proposals.append({"hash": pkt["hash"], "session_id": pkt["session_id"],
+                          "entry": {k: pkt.get(k) for k in ("session_id", "line_no", "text")},
+                          "things": things, "thing_errors": errors,
                           "severity": pkt["severity"], "response": response,
                           "established": established, "evidence": pkt.get("evidence")})
+        if not legacy_cli:
+            proposal = proposals[-1]
+            proposal.update(_tracking_decision(proposal, (tracking_evidence or {}).get(pkt["hash"]),
+                                               client, cache, usage, token_limit))
     return proposals

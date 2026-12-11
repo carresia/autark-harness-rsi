@@ -25,7 +25,8 @@ _LOCATED_LINE_RE = re.compile(r":\d+$")      # 错误产出的定位以 “:行�
 _VIEW_TOTAL_CAP = 4_000                   # 每一侧证据目录在并案提示词里的上限（字符）
 # 调查提示词：要能读到规则原文和裁决原文。收纳优先级 = 超出总量时谁先被略去（规则排在前面）。
 _INVEST_ORDER = {"user_verdict": 0, "skill_rule": 1, "error_output": 2,
-                 "skill_step": 3, "generation_action": 4}
+                 "skill_step": 3, "generation_action": 4, "historical_read_hit": 3,
+                 "quoted_reply": 4, "review": 4, "write": 5, "artifact_link": 2}
 
 MERGE_PROMPT = """你是"个人 skill 进化平台"的并案审核员。下面是两条用户纠偏各自的证据目录，每条证据有编号、类型、定位和正文节选。请判断这两条纠偏是否指向同一个问题。
 
@@ -95,6 +96,12 @@ def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool =
     seq = [(n, item) for n, item in enumerate(items or [])
            if not merge or (item.get("kind") in MERGE_KINDS and not is_behavior_candidate(item))]
     # 第一遍按优先级决定收哪些（生成动作从离质疑最近的往前收），第二遍按显示顺序渲染
+    def location(item):
+        locator = item.get("locator")
+        if item.get("kind") == "historical_read_hit" and item.get("path"):
+            return f"{locator} · {item['path']}（文档行 {item.get('document_line') or '未知'}）"
+        return locator
+
     included, used = [], 0
     for n, item in sorted(seq, key=lambda t: (order.get(t[1].get("kind"), 99),
                                               -t[0] if t[1].get("kind") == "generation_action" else t[0])):
@@ -103,17 +110,17 @@ def _view(items: List[dict], caps: Dict[str, int], total_cap: int, merge: bool =
         if not merge and item.get("kind") == "generation_action":
             content = (item.get("input") or {}).get("content")
             size += _CONTENT_EXCERPT if isinstance(content, str) and content.strip() else 0
-        if included and used + size + len(str(item.get("locator"))) + 60 > total_cap:
+        if included and used + size + len(str(location(item))) + 60 > total_cap:
             continue
         included.append((n, item))
-        used += size + len(str(item.get("locator"))) + 60
+        used += size + len(str(location(item))) + 60
     if merge:
         included.sort(key=lambda t: (order.get(t[1].get("kind"), 99), t[0]))
     # “正文相同”只存在于行为候选（error_output）和它同一行的生成动作之间。同一行的助手文本
     # （skill 步骤）与工具调用正文并不相同，不能当成重复项丢掉或改写。
     lines, candidates = [], {}
     for _, item in included:              # 收哪些已在第一遍定好，这里不再按总量截断
-        kind, locator = item.get("kind"), item.get("locator")
+        kind, locator = item.get("kind"), location(item)
         text = (item.get("text") or "").strip()
         if is_behavior_candidate(item):
             candidates[locator] = item.get("id")
@@ -309,6 +316,10 @@ INVESTIGATION_PROMPT = """你是"个人 skill 进化平台"的根因调查员。
  "timeline_evidence_ids": ["E-…"]}}"""
 
 
+def render_archive_context(items):
+    return _view(items, _INVEST_TEXT_CAP, _VIEW_TOTAL_CAP)
+
+
 def render_investigation_prompt(catalog: List[dict]) -> str:
     return INVESTIGATION_PROMPT.format(
         catalog=_view(catalog, _INVEST_TEXT_CAP, _INVEST_TOTAL_CAP))
@@ -491,15 +502,72 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
     }
 
 
+def render_search_plan_prompt(subjects, catalog):
+    """Show the investigator the question, verified leads and available archive scopes."""
+    groups = {}
+    for item in catalog:
+        groups.setdefault(item["kind"], []).append(item)
+    kinds = ("entry", "user_verdict", "anchor", "artifact_link", "error_output", "generation_action",
+             "historical_read_hit", "review", "skill_step", "skill_rule", "rule")
+    preview = "\n".join(_view(groups[k], {k: 650}, 1800) for k in kinds if k in groups)
+    scope = {"sessions": sorted({e["session_id"] for e in catalog if e.get("session_id")}),
+             "skills": sorted({e["skill"] for e in catalog if e.get("skill")})}
+    return """你负责 P1 归档调查的查档计划。本次只决定下一步查什么，调查结论由下一次调用给出。
+以用户原话及候选所指的具体决定为范围。区分用户提问、助手解释、实际写入、评审意见和后来生效的裁决。
+检查关键链条：当时的上游要求、发生分歧的决定、谁作出或确认、哪个动作写入、适用哪版规则。
+下列材料是目录节选。缺少引文不能证明归档里没有；认定某项要求缺失，需先在适用范围查过。
+对每个影响判断的缺口，选能区分两种具体解释的检索。purpose 写明待核事实，以及哪种结果会改变判断。
+沿现有证据里的产物引用、字段名、用户措辞或评审用语取词。E- 开头的证据编号只供引用，
+不得放入检索词或正则。已知会话时选 session 和具体行段；查规则时用列出的 skill 名。
+terms 是“任一词命中”。不要用“skill”“写入”等通用词搜全归档，不要排列同一查询的近义变体。
+范围只选 requirements、artifacts、reviews、skill、session、sessions。仅线索确实跨会话时用 sessions。
+每项给 scope、purpose、basis_ids，另给 terms 或 regex；指定会话行段时可省检索词。
+scope 为 session 时给 session_id；为 skill 时给 skill。依据只引用下方真实编号。
+只输出一个 JSON 对象，有待查项时形如 {"searches":[{"scope":"…","terms":["…"],"purpose":"…","basis_ids":["…"]}]}。
+已有充分证据，或缺口无法用现有归档解决时，输出 {"searches":[],"reason":"给出已有证据编号或指出无法取得的材料"}。
+这里不输出 root_cause、时间线或最终报告。
+【本案入口与调查对象】\n""" + json.dumps(subjects, ensure_ascii=False) + "\n【已有定位】\n" + json.dumps(
+        scope, ensure_ascii=False) + "\n【证据节选】\n" + preview
+
+
 def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, client, cache, usage,
-                      token_limit: int = 5_000_000, stats=None) -> dict:
+                      token_limit: int = 5_000_000, stats=None, search_archive=None, subjects=()) -> dict:
     """对一个问题的证据目录做一次根因调查并校验。结果另含组内最高 severity，供严重问题通知使用。
 
     调用没发出去（超当日限额）或失败时，返回未定位的调查结果，补证清单里写明原因，不抛异常。
     """
-    resp = _chat_json(INVESTIGATION_PREFIX, render_investigation_prompt(catalog), client, cache,
-                      usage, token_limit, stats, INVESTIGATION_PREFIX)
+    receipts, found = [], []
+    followup = None
+    if search_archive:
+        plan_prompt = render_search_plan_prompt(subjects, catalog)
+        plan = _chat_json("investigation-search", plan_prompt, client, cache, usage, token_limit, stats,
+                          INVESTIGATION_PREFIX)
+        if plan is not None and not isinstance(plan.get("searches"), list):
+            plan = _chat_json("investigation-search", plan_prompt +
+                              "\n上一份回答缺少 searches 数组。本次只返回查档计划，材料不足时说明要查的范围与原词。",
+                              client, cache, usage, token_limit, stats, INVESTIGATION_PREFIX)
+        searches = (plan or {}).get("searches")
+        if isinstance(searches, list) and searches:
+            found, receipts = search_archive(searches)
+        prior = {e["id"] for e in catalog}
+        added = [e for e in found if e["id"] not in prior]
+        catalog.extend(added)
+        followup = {"requests": searches, "results": receipts, "added_evidence_ids": [e["id"] for e in added],
+                    "reason": (plan or {}).get("reason") or
+                              ("未收到有效查档计划" if not isinstance(searches, list) else "")}
+    prompt = render_investigation_prompt(catalog)
+    if subjects:
+        prompt += "\n【本案入口与调查对象】\n" + json.dumps(subjects, ensure_ascii=False)
+    if followup is not None:
+        summaries = [{k: v for k, v in log.items() if k != "evidence_ids"} for log in receipts]
+        prompt += ("\n【补查执行结果】\n" + json.dumps({"reason": followup["reason"], "queries": summaries},
+                    ensure_ascii=False) + "\n【补查命中原文】\n" + render_archive_context(found) +
+                   "\n现在给最终调查结果。逐项说明哪些出处支持判断。用户问句不能直接当作已生效裁决；"
+                   "零命中只适用于实际完整读取的范围。部分读取、范围不可用、版本未核实，须保留相应缺口。")
+    resp = _chat_json(INVESTIGATION_PREFIX, prompt, client, cache, usage, token_limit, stats, INVESTIGATION_PREFIX)
     result = validate_investigation(resp, catalog, fingerprint)
+    if followup is not None:
+        result["followup"] = followup
     known = [s for s in (group.get("severities") if isinstance(group, dict) else None) or []
              if s in _SEVERITY_ORDER]
     result["severity"] = min(known, key=_SEVERITY_ORDER.get, default="normal")

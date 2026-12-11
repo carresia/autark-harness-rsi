@@ -464,6 +464,7 @@ def build_packet_evidence(packet: dict, events: List[dict], rules: List[dict],
     items += _behavior_items(packet, mine)
     items += _feedback_items(mine, corr_line)
     items += _rule_items(rules, events)
+    items.extend(packet.get("collector_evidence", []))
     return _dedupe(items)
 
 

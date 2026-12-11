@@ -1,2 +1,3 @@
 pyyaml
 pytest
+jsonschema>=4.18
