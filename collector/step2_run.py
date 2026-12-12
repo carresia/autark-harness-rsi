@@ -77,7 +77,7 @@ def run(prepared, out, model, send, input_rate, output_rate, max_tokens):
             checked = ctx.finalize(raw)
             if previous is not None:
                 for repair in state['repairs']:
-                    if 'statement' in repair:
+                    if 'statement' in repair and isinstance(repair['path'][-1], int):
                         at(answer, repair['path'])  # A returned claim cannot disappear on revision.
                 for item in state['valid']:
                     if item['path'] and isinstance(item['path'][-1], int):
@@ -90,8 +90,17 @@ def run(prepared, out, model, send, input_rate, output_rate, max_tokens):
                 checked['previous_repairs'] = state['repairs']
             save(out/(label+'-checked.json'), checked)
             review = review_request(checked)
+            retained = []
+            if previous is not None:
+                affected = {issue['path'][0] for issue in state['repairs'] if issue['path']}
+                if any(not issue['path'] for issue in state['repairs']):
+                    affected = set(QUESTIONS)
+                retained = [row for row in state['valid'] if isinstance(row['path'][-1], int)
+                            and row['path'][0] not in affected]
+                review = review_request(checked, retained=retained)
             verdict = json.loads(request(label+'-review', encode(review)), object_pairs_hook=unique_fields)
             result = apply_review(review, verdict)
+            result['decisions'].extend(retained)
             save(out/(label+'-result.json'), result)
             state.update(passed=result['passed'], repairs=result['repairs'],
                          valid=[row for row in result['decisions'] if row['supported']])
@@ -100,7 +109,7 @@ def run(prepared, out, model, send, input_rate, output_rate, max_tokens):
             previous = answer
             raw = request('revision', encode(dict(
                 instruction='返回完整修订回答。仅修复退回项。已成立主张保留原路径及原文，补答追加。不得删除难证内容逃避原问题。',
-                original_request=prompt, previous_answer=answer, repairs=result['repairs'])))
+                original_request=prompt, previous_answer=answer, repairs=result['repairs'], search_results=checked['search_results'])))
     except Exception as exc:
         state.update(passed=False, stopped=str(exc))
     finally:

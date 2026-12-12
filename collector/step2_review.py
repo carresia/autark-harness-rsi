@@ -6,7 +6,7 @@ import logging
 from jsonschema import Draft202012Validator
 
 
-def review_request(result, *, legacy_kind=False, check_inferences=True):
+def review_request(result, *, legacy_kind=False, check_inferences=True, retained=()):
     items, repairs = [], list(result['issues'])
     def visit(value, path):
         if isinstance(value, dict):
@@ -40,16 +40,54 @@ def review_request(result, *, legacy_kind=False, check_inferences=True):
             '只列委派不能证明实际读取；仅有分工不能断定唯一归属。每个决定给出可核对的理由。')
         if not legacy_kind:
             request['instruction'] += '仅含问题名的 path 表示检查整问是否答全。'
-        if check_inferences and not legacy_kind:
+        if result.get('protocol_version', 0) >= 8:
+            request['search_results'] = result['search_results']
+            request['instruction'] += (
+                '从冻结证据逐项列查用户疑问和纠正，核实回答中各自的调查结果。核对已识别前提和补查结果。'
+                '具体缺口须交代范围、材料及影响。事实可独立于根因成立，根因或越权裁决退回。'
+                '核对每项所指的角色、版本、事件先后和轮次，区分文档、实现、执行。'
+                '退回理由逐项指出可保留部分及须修订部分。'
+                '返回 JSON 对象 {"request_id":"复制本次ID","decisions":[{"path":["复制原路径"],'
+                '"supported":true,"reason":"具体依据"}]}。判定列表必须命名 decisions，不能命名 items。')
+        elif check_inferences and not legacy_kind:
             request['instruction'] += (
                 '逐句拆分事实与推断，分别检查每一部分。引文须匹配作出决定的人、阶段、轮次及版本。'
                 '认定甲促成乙，核对甲乙的时间顺序和把两者联系起来的当时记录；仅有先后或内容相似不足以归因。'
                 '认定越权或扩大许可，核对当时有效的授权边界、适用条件、具体动作与授权原话；事后纠正不能单独证明越权。'
                 '区分设计文档改动、程序实现与实际执行。任一实质推断缺依据，该条 supported 填 false，'
                 'reason 分别指出应保留的事实、应退回的推断及缺少的依据。已有充分直接证据的判断应保留。')
+        if result.get('protocol_version', 0) >= 9:
+            from .step2 import REMAINS, SCOPE_FIELDS
+            request['instruction'] += (
+                '先从用户原话逐项列出疑问与纠正，再对照回答；每个“原话核对”路径单独判定，'
+                'reason 逐项列出调查结果所在位置或已执行补查的范围、缺什么和影响。'
+                '免审许可与规则缺口字段逐句比较性质和实际断言。材料记载只支持转述，'
+                '若实际断言更强，即使自标材料记载或具体缺口也应退回。对已核实断言，'
+                '另返回非空 counterexample 字符串：给出也符合原文的较弱解释，并说明哪项直接证据排除它；'
+                '排除不了就退回该断言，保留较弱事实。')
+            for item in items:
+                path = item['path']
+                if len(path) == 3 and path[1] in SCOPE_FIELDS:
+                    claim = context['full_answer'][path[0]][path[1]][path[2]]
+                    if isinstance(claim, dict) and claim.get('性质') == SCOPE_FIELDS[path[1]][0]:
+                        item['requires_counterexample'] = True
+            try:
+                first = json.loads(context['first'])
+            except (ValueError, TypeError):
+                first = None
+            timeline = first.get('时间线') if isinstance(first, dict) else None
+            for i, event in enumerate(timeline if isinstance(timeline, list) else []):
+                if isinstance(event, dict) and event.get('用户原话'):
+                    items.append(dict(path=[REMAINS, '原话核对', str(i)], statement=event['用户原话'],
+                                      source=event.get('位置')))
         if 'previous_repairs' in result:
             request['previous_repairs'] = result['previous_repairs']
             request['instruction'] += '逐条核对前次退回原因及关联结论；删除难证判断而没有回答原问题仍须退回。'
+    if retained:
+        paths = {tuple(row['path']) for row in retained}
+        request['items'] = [row for row in items if tuple(row['path']) not in paths]
+        request['retained'] = retained
+        request['instruction'] += '核对修订对其他问题的影响。若已保留事实受影响，在所属整问路径退回并指明该事实路径。'
     request['request_id'] = hashlib.sha256(json.dumps(request, ensure_ascii=False,
                                                       sort_keys=True).encode()).hexdigest()
     return request
@@ -71,12 +109,21 @@ def apply_review(request, verdict):
         logger.warning('复核回复忽略额外字段 %s', field)
     decisions = []
     for index, row in enumerate(verdict['decisions']):
-        for field in row.keys() - decision['properties'].keys():
+        for field in row.keys() - decision['properties'].keys() - {'counterexample'}:
             logger.warning('复核回复忽略额外字段 decisions[%d].%s', index, field)
         decisions.append({field: row[field] for field in decision['properties']})
+        if any(type(key) not in (int, str) for key in row['path']):
+            raise ValueError('复核路径仅接受字符串和整数')
         item = expected.pop(tuple(row['path']), None)
         if item is None:
             raise ValueError('复核路径重复或不属于本次请求')
+        if item.get('requires_counterexample'):
+            alternative = row.get('counterexample')
+            if not isinstance(alternative, str) or not alternative.strip():
+                decisions[-1].update(supported=False, reason='缺少较弱解释与排除依据')
+                repairs.append(dict(**item, error=decisions[-1]['reason']))
+                continue
+            decisions[-1]['counterexample'] = alternative
         if not row['supported']:
             repairs.append(dict(**item, error=row['reason']))
     if expected:

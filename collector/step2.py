@@ -47,7 +47,7 @@ LEGACY_REVIEW = REVIEW
 FIRST, REVIEW, DISCLOSE, CONFIRM, WAIVER, REMAINS = (
     '具体决定的来源与沿用', '评审规则和各轮实际评审', '决定者和向用户的披露',
     '下游承接上游的依据', '本次改动的评审要求与执行', '用户纠偏及影响')
-QUESTIONS = {
+V7_QUESTIONS = {
     FIRST: {'首次定位与当时约束': '从用户指出的结果上溯具体决定，定位最早材料和当时约束。',
             '后续沿用与改动': '定位后续产物怎样沿用或改变决定。',
             '职责与规则缺口': '涉及职责才追查归属。约束允许多种方案时留作设计决定。已查实的规则缺口写明版本、核查范围和具体决定，交给 P2。缺口与因果分别取证。'},
@@ -61,6 +61,33 @@ QUESTIONS = {
     REMAINS: {'纠正的具体决定': '引用用户原话，区分疑问与裁决。没有纠偏时说明依据。',
               '上下游影响与后续决定': '逐项追踪受影响产物和决定。区分修订历史、内容不一致和实际沿用旧决定。'}
 }
+QUESTIONS = {
+    FIRST: {'最早决定': '从用户指出的结果向前定位最早能查到的材料。',
+            '当时需求与规则': '分别引用用户原话和适用条款，核对适用条件。',
+            '实际分工': '定位记录所载的职责分配。',
+            '后续沿用与改动': '查后续版本和决定。分别定位设计修改、程序实现、实际执行。',
+            '规则缺口': '查实缺口时列事发版本、核查范围和缺少指引的具体决定，交 P2。'},
+    REVIEW: {'报告怎样使用材料': '逐轮对照委派要求与配对的实际返回，查报告怎样使用材料。',
+             '报告发现': '只引用本轮发现。报告未提及只能记本轮报告未提及。',
+             '后续处置': '另取后续记录核对发现怎样处置，注明所涉轮次。'},
+    DISCLOSE: {'决定者': '定位谁作出决定。', '决定来源的披露': '引用当时给用户的消息或文档。',
+               '实际后果的披露': '交付时怎样解释实际后果？后来的解释单独列出。'},
+    CONFIRM: {'应取得的输入': '引用适用的输入规则。', '实际取得的输入': '定位交付内容及版本。',
+              '用户确认范围': '对照用户原话和所回应的材料。', '关键需求的传递': '追踪具体需求到了哪里。',
+              '冲突与处置': '对照双方原文、当时可见材料、规则要求与实际处理。'},
+    WAIVER: {'改动与评审要求': '查规则对具体改动是否适用。', '实际评审': '定位覆盖该改动的执行记录。仅缺记录时写无法确认是否评审。',
+             '免审许可': '仅在查实跳过应做的评审时核对许可原话、对象和轮次。其他情形说明依据。'},
+    REMAINS: {'用户疑问与纠正': '逐项区分询问、否定和新要求。', '产物版本': '对应每项疑问或纠正，核对修订历史与当前内容。',
+              '后续决定': '逐项定位后续实际采用的版本或具体缺口。文档不一致本身不能证明沿用。'}
+}
+
+
+def questions_for(version):
+    if version >= 8:
+        return QUESTIONS
+    return V7_QUESTIONS if version == 7 else LEGACY_QUESTIONS
+
+
 RULE_COVERAGE = '评审规则覆盖范围'
 RULE_REQUIREMENT = '检查事发规则、评分表与清单能否覆盖本案风险。即使没有已知轮次也要调查，并区分不适用与缺记录。'
 
@@ -136,7 +163,7 @@ def unique_fields(pairs):
     return result
 
 
-CURRENT_VERSION = 7
+CURRENT_VERSION = 9
 
 
 def coordinate(eid, message, start, end):
@@ -167,8 +194,15 @@ def coordinate_schema():
 COORDINATES = Draft202012Validator(coordinate_schema())
 
 
+# Each positive assertion must point to the material that supports its scope.
+SCOPE_FIELDS = {
+    '免审许可': ('已核实许可', ('用户许可原话', '所涉改动', '适用轮次')),
+    '规则缺口': ('已核实规则缺口', ('事发版本', '已核查范围', '缺指引的决定')),
+}
+
+
 def prompt_template(version=CURRENT_VERSION):
-    if version not in (1, 2, 3, 4, 5, 6, 7):
+    if version not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
         raise ValueError('未知的提示词版本')
     parts = [
         '调查本案具体问题，逐项回答六问。第一步回答提供线索，事实回到本包核实。'
@@ -186,7 +220,7 @@ def prompt_template(version=CURRENT_VERSION):
            '在“报告怎样使用材料”中只分析本轮报告。报告原文不足以判断材料用途时，说明所缺证据及影响。'),
         '原始证据包\n${evidence}', '第一步回答\n${first}',
         '各轮评审的委派与读取记录\n${rounds}',
-        '各字段的调查要求\n' + json.dumps(QUESTIONS if version >= 7 else LEGACY_QUESTIONS, ensure_ascii=False),
+        '各字段的调查要求\n' + json.dumps(questions_for(version), ensure_ascii=False),
         '独立检索清单的格式\n' + json.dumps(search_schema(), ensure_ascii=False).replace('$', '$$'),
         '只输出 JSON，按模板填写\n${answer_template}']
     if version >= 3:
@@ -211,6 +245,18 @@ def prompt_template(version=CURRENT_VERSION):
         parts[-2] = '本包可选坐标如下。可缩小连续行段。\n${coordinates}'
     if version >= 7:
         parts.insert(1, RULE_REQUIREMENT)
+    if version >= 8:
+        parts[0] = ('只调查事实和具体缺口。对每个关键疑问、纠正及已识别的关键前提给出调查结果。'
+                    '理由须按出处转述。根因、越权裁决交第三步，架构选择交 P2。'
+                    '每条事实须能在另一种根因解释下独立成立。缺口写已查范围、缺哪份材料、妨碍哪个判断。'
+                    '仅提交影响已识别前提的检索，对象优先填写冻结包证据编号。'
+                    '陈述事件先后时在该条判断附“先后引用”，依时间顺序填写两个引用数组下标（从0开始）。')
+    if version >= 9:
+        parts.append('免审许可、规则缺口字段的每项须填“性质”：材料记载、具体缺口、不适用，'
+                     '或分别填已核实许可、已核实规则缺口。每条许可逐一对应具体改动与轮次。'
+                     '已核实许可须附“依据下标”对象，键为用户许可原话、所涉改动、适用轮次；'
+                     '已核实规则缺口的键为事发版本、已核查范围、缺指引的决定。值为本条引用的零起算整数下标。'
+                     '若材料只记载当事人说法、处置或局部条文，只能按出处转述。具体缺口写查过哪里、缺什么和妨碍哪个判断。')
     return '\n\n'.join(parts)
 
 
@@ -258,7 +304,7 @@ class FrozenStep2:
                                 '委派原文': prompt_text, '读取记录': reads, '读取缺口': gaps})
 
     def template(self, version=CURRENT_VERSION):
-        questions = QUESTIONS if version >= 7 else LEGACY_QUESTIONS
+        questions = questions_for(version)
         review = REVIEW if version >= 7 else LEGACY_REVIEW
         def fields(title):
             if version < 5:
@@ -271,11 +317,14 @@ class FrozenStep2:
                          for stage, reports in self.stages.items()}
         if version >= 7:
             blank[review][RULE_COVERAGE] = [{'判断': '', '引用': []}]
+        if version >= 9:
+            for title, field in ((FIRST, '规则缺口'), (WAIVER, '免审许可')):
+                blank[title][field][0]['性质'] = '材料记载'
         blank[SEARCH] = []
         return blank
 
     def schema(self, version=CURRENT_VERSION):
-        questions = QUESTIONS if version >= 7 else LEGACY_QUESTIONS
+        questions = questions_for(version)
         review = REVIEW if version >= 7 else LEGACY_REVIEW
         def fields(title):
             if version >= 5:
@@ -284,6 +333,9 @@ class FrozenStep2:
                     reference = coordinate_schema()
                 claim = obj({'判断': string('单项判断或缺证说明'),
                              '引用': {'type': 'array', 'items': reference}})
+                if version >= 8:
+                    claim['properties']['先后引用'] = dict(type='array', minItems=2, maxItems=2,
+                                                     uniqueItems=True, items=dict(type='integer', minimum=0))
                 return obj({key: dict(type='array', minItems=1, items=claim, description=description)
                             for key, description in questions[title].items()})
             return obj({key: string(description) for key, description in questions[title].items()})
@@ -295,6 +347,17 @@ class FrozenStep2:
             coverage['description'] = RULE_REQUIREMENT
             props[review]['properties'][RULE_COVERAGE] = coverage
             props[review]['required'].append(RULE_COVERAGE)
+        if version >= 9:
+            for title, field in ((FIRST, '规则缺口'), (WAIVER, '免审许可')):
+                claim = props[title]['properties'][field]['items'].copy()
+                props[title]['properties'][field]['items'] = claim
+                positive, roles = SCOPE_FIELDS[field]
+                claim['properties'] = dict(claim['properties'], 性质={'enum': [
+                    '材料记载', '具体缺口', '不适用', positive]},
+                    依据下标=obj({role: dict(type='integer', minimum=0) for role in roles}))
+                claim['required'] = [*claim['required'], '性质']
+                claim['if'] = {'properties': {'性质': {'const': positive}}}
+                claim['then'] = {'required': ['依据下标']}
         props[SEARCH] = search_schema()
         return {'$schema': 'https://json-schema.org/draft/2020-12/schema', **obj(props)}
 
@@ -416,6 +479,23 @@ class FrozenStep2:
                         else '\n'.join(line['text'] for line in ref['lines']))
             if quote and (not quote.strip() or quote not in original):
                 issues.append(f'{coordinate} 所选原文未匹配逐字引语 {quote!r}')
+        order = item.get('先后引用') if version >= 8 and isinstance(item, dict) else None
+        if isinstance(order, list) and len(order) == 2 and all(type(i) is int for i in order):
+            if any(i < 0 or i >= len(refs) for i in order):
+                issues.append('先后引用未指向两个有效引用')
+            else:
+                before, after = (refs[i] for i in order)
+                def position(ref):
+                    match = re.search(r'会话 ([\w-]+) 第 (\d+) 行', ref['source'])
+                    if match and (ref.get('message_line') or ref['source'].count('行') == 1):
+                        return match[1], ref.get('message_line') or int(match[2])
+                a, b = position(before), position(after)
+                if a and b and a[0] == b[0] and a[1] > b[1]:
+                    issues.append('同一会话中所称先发生的事件归档位置更晚')
+                dates = [re.findall(r'\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\b', r['source'])
+                         for r in (before, after)]
+                if all(len(d) == 1 for d in dates) and dates[0][0] > dates[1][0]:
+                    issues.append('出处时间与所称先后顺序矛盾')
         lacking = (isinstance(statement, str) and statement.startswith('证据不足：')
                    and bool(statement[5:].strip()))
         if not refs and not issues and not lacking:
@@ -432,7 +512,7 @@ class FrozenStep2:
                   Draft202012Validator(self.schema(version)).iter_errors(answer)]
         if not isinstance(answer, dict):
             raise ValueError('第二步回答必须为 JSON 对象')
-        questions = QUESTIONS if version >= 7 else LEGACY_QUESTIONS
+        questions = questions_for(version)
         review = REVIEW if version >= 7 else LEGACY_REVIEW
         answers = {}
         def checked_fields(title, row, path, report=None):
@@ -441,7 +521,7 @@ class FrozenStep2:
                 return result
             for field in questions[title]:
                 value = row.get(field)
-                required = report if field in ('报告怎样使用材料', '评审发现、处置与原因') else None
+                required = report if field in ('报告怎样使用材料', '评审发现、处置与原因', '报告发现') else None
                 if version >= 5 and isinstance(value, list):
                     result[field] = [self.structured_claim(item, required, version) for item in value]
                 elif version < 5 and isinstance(value, str):
@@ -449,6 +529,15 @@ class FrozenStep2:
                 else:
                     continue
                 for i, claim in enumerate(result[field]):
+                    if version >= 9 and field in SCOPE_FIELDS and isinstance(value[i], dict):
+                        item = value[i]
+                        positive, roles = SCOPE_FIELDS[field]
+                        if item.get('性质') == positive:
+                            indices = item.get('依据下标')
+                            for role in roles:
+                                index = indices.get(role) if isinstance(indices, dict) else None
+                                if type(index) is not int or not 0 <= index < len(claim['references']):
+                                    claim['issues'].append(f'{role}缺少有效引用下标')
                     if claim['issues']:
                         issues.append(dict(path=[*path, field, i], error=claim['issues']))
             return result
@@ -484,8 +573,102 @@ class FrozenStep2:
                 span = re.search(r' L(\d+)-L(\d+)$', str(query.get('要检索的对象或会话行段')))
                 if span and int(span[1]) > int(span[2]):
                     issues.append(dict(path=[SEARCH, i], error='行段倒置'))
-        return dict(answers=answers, review_inputs=self.rounds, searches=queries, issues=issues,
+        result = dict(answers=answers, review_inputs=self.rounds, searches=queries, issues=issues,
                     semantic_review='待核对各判断是否由所引材料支持')
+        if version >= 8:
+            result['protocol_version'] = version
+            result['search_results'] = self.search_frozen(queries)
+        return result
+
+    def search_frozen(self, queries):
+        from .evidence_collection import _matcher
+        logs = []
+        validator = Draft202012Validator(search_schema()['items'])
+        for query in queries if isinstance(queries, list) else []:
+            if not validator.is_valid(query):
+                continue
+            target = query['要检索的对象或会话行段']
+            log = dict(request=query, impact=query['检索要解决的疑问'], scope=target, hits=[])
+            logs.append(log)
+            span = re.fullmatch(r'(\S+) L([1-9]\d*)-L([1-9]\d*)', target)
+            selector = span[1] if span else target
+            scope = query['要检索的材料类别']
+            candidates = []
+            for eid, section in self.sections.items():
+                source = section['source']
+                sessions = re.findall(r'会话 ([\w-]+) 第 (\d+) 行', source)
+                if scope == '卡内全部会话':
+                    relevant = bool(sessions)
+                elif scope == '指定会话':
+                    relevant = eid == selector or any(sid == selector for sid, _ in sessions)
+                else:
+                    relevant = selector in (eid, source, section['title'])
+                if relevant:
+                    candidates.append((eid, section, sessions))
+            if not candidates:
+                log.update(status='unavailable', reason='指定材料不在冻结检索范围')
+                continue
+            terms, regex = query['逐字检索词'], query['检索正则表达式']
+            try:
+                match = _matcher({'regex': regex} if regex else {'terms': terms}) if regex or terms else None
+            except (ValueError, re.error) as exc:
+                log.update(status='unavailable', reason=str(exc))
+                continue
+            log['actual_scope'] = [eid for eid, _, _ in candidates]
+            log['coverage'] = '仅检索冻结材料中提供的行段'
+            covered = False
+            for eid, section, sessions in candidates:
+                for message, rows in section['lines'].items():
+                    if span:
+                        position = message or (int(sessions[0][1]) if len(sessions) == 1 else None)
+                        if position is None or not int(span[2]) <= position <= int(span[3]):
+                            continue
+                    covered = True
+                    for line, content in rows.items():
+                        if match is None or match(content):
+                            log['hits'].append(coordinate(eid, message, line, line))
+            if not covered:
+                log.update(status='unavailable', reason='冻结材料中没有所指定的消息行段')
+                continue
+            log['status'] = 'complete'
+        return logs
+
+
+
+def collect_case_replies(evidence, archive):
+    """Freeze assistant replies to identifiable case messages until the next user turn."""
+    from .extract import _line_text
+    sections = index_pack(evidence)
+    anchors = {}
+    for eid, section in sections.items():
+        match = re.match(r'会话 ([\w-]+) 第 (\d+) 行', section['source'])
+        if match and match[1] == archive.stem and '用户' in section['title']:
+            anchors[int(match[2])] = eid
+    next_id = max(int(eid[1:]) for eid in sections) + 1
+    logs = {line: dict(anchor=eid, replies=[], status='未匹配归档用户原话') for line, eid in anchors.items()}
+    active = None
+    with archive.open() as src:
+        for number, raw in enumerate(src, 1):
+            row = json.loads(raw)
+            message = row.get('message') or {}
+            text = _line_text(message.get('content'))
+            if not text or row.get('isSidechain'):
+                continue
+            if row.get('type') == 'user':
+                active = None
+                if number in anchors:
+                    values = sections[anchors[number]]['lines']
+                    if len(values) == 1 and '\n'.join(next(iter(values.values())).values()).strip() == text.strip():
+                        active = logs[number]
+                        active['status'] = '已查本次用户消息之后的回复'
+            elif active is not None and row.get('type') == 'assistant':
+                eid = f'E{next_id}'
+                next_id += 1
+                evidence += f"\n### {eid}｜assistant 对 {active['anchor']} 的会话回复\n"
+                evidence += f"出处：会话 {archive.stem} 第 {number} 行（{row.get('timestamp', '')}）\n"
+                evidence += ''.join(f'L{i}| {line}\n' for i, line in enumerate(text.splitlines(), 1))
+                active['replies'].append(eid)
+    return evidence, list(logs.values())
 
 
 def main(argv=None):
@@ -496,6 +679,10 @@ def main(argv=None):
         prepare.add_argument('--' + arg, type=Path, required=True)
     prepare.add_argument('--relationship', default='', help='Optional case-specific relationship clue')
     prepare.add_argument('--collection', type=Path, help='Explicitly included collector evidence pack')
+    refreeze = sub.add_parser('refreeze', help='Upgrade a verified frozen case and include archived replies')
+    refreeze.add_argument('--run', type=Path, required=True)
+    refreeze.add_argument('--out', type=Path, required=True)
+    refreeze.add_argument('--reply-archive', type=Path, action='append', required=True)
     finalize = sub.add_parser('finalize', help='Check a raw response against the frozen request')
     finalize.add_argument('--run', type=Path, required=True)
     finalize.add_argument('--response', type=Path, required=True)
@@ -525,7 +712,7 @@ def main(argv=None):
         result = json.loads((args.run/'step2.json').read_text())
         request = review_request(result)
         decisions = json.loads(args.decisions.read_text(), object_pairs_hook=unique_fields)
-        if ('review_context' in result and isinstance(decisions, dict)
+        if ('protocol_version' not in result and 'review_context' in result and isinstance(decisions, dict)
                 and decisions.get('request_id') != request['request_id']):
             request = review_request(result, check_inferences=False)
             if decisions.get('request_id') != request['request_id']:
@@ -560,6 +747,21 @@ def main(argv=None):
             or prompt != (args.run/'prompt-2.txt').read_text()
             or ctx.schema(version) != json.loads((args.run/'schema.json').read_text())):
         raise ValueError('冻结输入与发送的提示词或 Schema 不一致')
+    if args.command == 'refreeze':
+        evidence, logs = frozen['evidence'], []
+        for archive in args.reply_archive:
+            evidence, found = collect_case_replies(evidence, archive)
+            logs.append(dict(archive=str(archive), anchors=found))
+        updated = FrozenStep2(evidence, [])
+        updated.rounds, updated.stages = ctx.rounds, ctx.stages
+        prompt = updated.prompt(frozen['first'], frozen['relationship'])
+        frozen.update(prompt_version=CURRENT_VERSION, evidence=evidence, reply_searches=logs,
+                      prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest())
+        args.out.mkdir(parents=True, exist_ok=False)
+        (args.out/'prompt-2.txt').write_text(prompt)
+        (args.out/'schema.json').write_text(json.dumps(updated.schema(), ensure_ascii=False, indent=2))
+        (args.out/'frozen.json').write_text(json.dumps(frozen, ensure_ascii=False, indent=2))
+        return 0
     raw = args.response.read_bytes()
     out = args.run
     if args.command == 'replay-v5':
@@ -589,7 +791,7 @@ def main(argv=None):
     else:
         result = ctx.finalize(raw.decode(), version)
     if version >= 7:
-        result['review_context'] = dict(requirements=QUESTIONS, rule_coverage=RULE_REQUIREMENT,
+        result['review_context'] = dict(requirements=questions_for(version), rule_coverage=RULE_REQUIREMENT,
                                         evidence=frozen['evidence'], first=frozen['first'],
                                         full_answer=json.loads(raw))
         with (out/'response-original.txt').open('xb') as saved:

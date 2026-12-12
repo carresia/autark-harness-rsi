@@ -69,12 +69,12 @@ def test_round_receipts_are_fixed_inputs_and_report_claims_require_the_matching_
     answer = b.template()
     assert '实际返回给评审的材料' not in str(answer)
     row = answer[REVIEW]['layout']['E3']
-    row['评审发现、处置与原因'] = [judgment('发现行距问题', '【E5 L1】')]
+    row['报告发现'] = [judgment('发现行距问题', '【E5 L1】')]
     result = b.finalize(json.dumps(answer))
-    assert result['answers'][REVIEW]['layout']['E3']['评审发现、处置与原因'][0]['issues']
-    row['评审发现、处置与原因'] = [judgment('报告记载检查行距', '【E3 L1】')]
+    assert result['answers'][REVIEW]['layout']['E3']['报告发现'][0]['issues']
+    row['报告发现'] = [judgment('报告记载检查行距', '【E3 L1】')]
     result = b.finalize(json.dumps(answer))
-    assert not result['answers'][REVIEW]['layout']['E3']['评审发现、处置与原因'][0]['issues']
+    assert not result['answers'][REVIEW]['layout']['E3']['报告发现'][0]['issues']
     assert result['review_inputs'] == b.rounds
 
 
@@ -100,6 +100,8 @@ def test_offline_entry_freezes_input_before_response_is_checked(tmp_path):
         if isinstance(fields, dict):
             for field in fields:
                 fields[field] = [judgment('证据不足：缺历史规则，因此无法判断当时的要求。')]
+                if field in ('规则缺口', '免审许可'):
+                    fields[field][0]['性质'] = '具体缺口'
     field = next(iter(answer[FIRST]))
     answer[FIRST][field] = [judgment('原稿要求', '【E1 L3-L4】')]
     response = tmp_path/'response.txt'
@@ -116,11 +118,11 @@ def test_report_input_fields_cannot_be_overwritten_by_the_model():
     answer = ctx.template()
     row = answer[REVIEW]['layout']['E3']
     row['实际返回给评审的材料'] = '全文已交付【E1 L3】'
-    row['评审发现、处置与原因'] = [judgment('全文已交付', '【E1 L3】')]
+    row['报告发现'] = [judgment('全文已交付', '【E1 L3】')]
     checked = ctx.finalize(json.dumps(answer))
     assert checked['review_inputs'][0]['读取缺口']
     assert any(i['path'] == [REVIEW, 'layout', 'E3'] for i in checked['issues'])
-    claim = checked['answers'][REVIEW]['layout']['E3']['评审发现、处置与原因'][0]
+    claim = checked['answers'][REVIEW]['layout']['E3']['报告发现'][0]
     assert claim['issues'] and not checked['review_inputs'][0]['读取记录']
 
 
@@ -277,6 +279,8 @@ def test_independent_review_returns_only_wrong_adjacent_line(tmp_path):
         if isinstance(fields, dict):
             for field in fields:
                 fields[field] = [judgment('证据不足：缺规则，无法核实。')]
+                if field in ('规则缺口', '免审许可'):
+                    fields[field][0]['性质'] = '具体缺口'
     field = next(iter(answer[FIRST]))
     answer[FIRST][field] = [judgment('要求保留缩进', '【E1 L3】'), judgment('设计稿要求保留缩进', '【E1 L4】')]
     response = tmp_path/'response'
@@ -322,15 +326,17 @@ def test_complete_claims_do_not_substitute_for_complete_investigation(tmp_path):
         if isinstance(fields, dict):
             for field in fields:
                 fields[field] = [judgment('证据不足：缺规则，无法确认要求。')]
+                if field in ('规则缺口', '免审许可'):
+                    fields[field][0]['性质'] = '具体缺口'
     answer[DISCLOSE]['决定者'] = [judgment('编辑选择缩进', '【E6 L2】')]
-    answer[DISCLOSE]['向用户的披露'] = [judgment('交付记录列明编辑的选择', '【E6 L2】')]
+    answer[DISCLOSE]['实际后果的披露'] = [judgment('交付记录列明编辑的选择', '【E6 L2】')]
     calls = []
 
     def send(prompt, timeout, limit):
         calls.append(prompt)
         if len(calls) in (1, 3):
             if len(calls) == 3:
-                answer[DISCLOSE]['向用户的披露'].append(judgment('记录说明首行留白', '【E6 L2】'))
+                answer[DISCLOSE]['实际后果的披露'].append(judgment('记录说明首行留白', '【E6 L2】'))
             reply = answer
         else:
             req = json.loads(prompt)
@@ -383,3 +389,52 @@ def test_trial_thresholds_are_inclusive_and_both_classes_need_samples(tmp_path, 
     assert main(args) == 0
     config.write_text(config.read_text().replace('95', '96'))
     assert main(args) == 1
+
+
+def test_archive_order_rejects_a_later_message_as_the_earlier_event():
+    ctx = inputs()
+    item = judgment('先发生的是后一条消息', '【E2 @19 L1】', '【E2 @13 L1】')
+    item['先后引用'] = [0, 1]
+    assert ctx.structured_claim(item, None, 8)['issues']
+    item['先后引用'] = [1, 0]
+    assert not ctx.structured_claim(item, None, 8)['issues']
+
+
+def test_followup_distinguishes_frozen_hits_from_an_unavailable_source():
+    query = {'要检索的材料类别': '产物快照', '要检索的对象或会话行段': 'E1',
+             '逐字检索词': ['缩进'], '检索正则表达式': '', '检索要解决的疑问': '核实排版要求'}
+    found, missing = inputs().search_frozen([query, dict(query, 要检索的对象或会话行段='缺失稿')])
+    assert found['hits'] == judgment('', '【E1 L4】')['引用']
+    assert missing['status'] == 'unavailable' and missing['reason'] and missing['impact']
+
+
+def test_verified_permission_requires_resolvable_evidence_for_each_role():
+    from collector.step2 import WAIVER
+    ctx = inputs()
+    answer = ctx.template()
+    claim = judgment('此改动获得免审许可', '【E1 L3】')
+    claim.update(性质='已核实许可', 依据下标={'用户许可原话': 0, '所涉改动': 0, '适用轮次': 1})
+    answer[WAIVER]['免审许可'] = [claim]
+    problems = ctx.finalize(json.dumps(answer))['answers'][WAIVER]['免审许可'][0]['issues']
+    assert '适用轮次缺少有效引用下标' in problems
+
+
+def test_archive_followup_reads_reply_only_for_verified_user_turn(tmp_path):
+    from collector.step2 import collect_case_replies
+    archive = tmp_path/'abc.jsonl'
+    rows = [('user', '确认范围？'), ('assistant', '只限本次。'), ('user', '其他事情'), ('assistant', '无关回复')]
+    archive.write_text('\n'.join(json.dumps(dict(type=r, message=dict(content=t))) for r, t in rows))
+    pack = '### E1｜用户消息\n出处：会话 abc 第 1 行\nL1| 确认范围？'
+    evidence, logs = collect_case_replies(pack, archive)
+    assert logs[0]['replies'] == ['E2'] and '只限本次。' in evidence and '无关回复' not in evidence
+    assert collect_case_replies(pack.replace('确认范围？', '错误原话'), archive)[1][0]['replies'] == []
+
+
+def test_positive_review_without_required_counterexample_returns_only_that_claim():
+    from collector.step2_review import apply_review
+    request = dict(request_id='r', issues=[], items=[
+        dict(path=['许可', 0], requires_counterexample=True), dict(path=['记载', 0])])
+    decisions = [dict(path=item['path'], supported=True, reason='核对原文') for item in request['items']]
+    review = apply_review(request, dict(request_id='r', decisions=decisions))
+    assert not review['passed'] and [r['path'] for r in review['repairs']] == [['许可', 0]]
+    assert [r['supported'] for r in review['decisions']] == [False, True]
