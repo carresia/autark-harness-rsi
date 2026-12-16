@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional
 
+from collector.collection import _SECRET, _exclude
+
 _GIT_TIMEOUT = 30
 _BASE_DIR_RE = re.compile(r"Base directory for this skill:\s*(\S+)")
 # 明确的产物根目录声明，只有一种写法算数：“`.pev/` 是 PEV 家族 skill 共享的根目录”。
@@ -59,7 +61,7 @@ def _git_docs(install: Path, commit: str, skill: Optional[str]) -> List[dict]:
     if listing is None:
         return []
     skill_dir = _skill_dir_in_tree(listing, skill)
-    if skill_dir is None:
+    if skill_dir is None or not (repo / skill_dir).resolve().is_relative_to(install.resolve()):
         return []
     prefix = f"{skill_dir}/" if skill_dir else ""
     files = sorted((p for p in listing.splitlines()
@@ -68,7 +70,7 @@ def _git_docs(install: Path, commit: str, skill: Optional[str]) -> List[dict]:
     docs = []
     for path in files:
         text = _git(repo, "show", f"{commit}:{path}")
-        if text is None:
+        if text is None or _SECRET.search(text.encode()) or any(_exclude(Path(part)) for part in Path(path).parts):
             continue
         docs.append({"path": path, "text": text, "source": f"git {commit[:12]}",
                      "locator": f"{commit}:{path}", "historical": True})
@@ -82,24 +84,52 @@ def _release_dir(install: Path, release_id: str, skill: Optional[str]) -> Option
     for d in [cur, *cur.parents]:
         if (d / "releases").is_dir():
             cand = d / "releases" / release_id / skill
-            return cand if cand.is_dir() else None
+            return cand if cand.is_dir() and cand.resolve() == cand else None
     return None
+
+
+def authorized_install(path, workdirs):
+    if not path.is_absolute():
+        return None
+    try:
+        install = path.resolve()
+        for wd in workdirs or []:
+            root = Path(wd).resolve()
+            if (install.is_relative_to(root) and not any(
+                    _exclude(part) for part in (install, *install.parents) if part.is_relative_to(root))
+                    and not (install / "SKILL.md").is_symlink() and (install / "SKILL.md").is_file()):
+                return install
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def current_rules(root: Path):
+    """从获准安装目录读取规则。子目录、符号链接和敏感内容遵从采集边界。"""
+    for file in sorted(root.rglob("*")):
+        if (file.suffix.lower() not in (".md", ".json") or not file.is_file()
+                or not file.resolve().is_relative_to(root.resolve())
+                or any(_exclude(p) or p.name in {"scripts", "tests"}
+                       for p in (file, *file.parents) if p != root and p.is_relative_to(root))):
+            continue
+        try:
+            raw = file.read_bytes()
+            if _SECRET.search(raw):
+                continue
+            text = raw.decode()
+        except (OSError, UnicodeError):
+            continue
+        yield dict(path=str(file), text=text, source="现行规则", locator=str(file), historical=False)
 
 
 def _release_docs(root: Path, release_id: str, skill: str) -> List[dict]:
     label = f"releases/{release_id}/{skill}"
-    files = sorted((f for f in root.rglob("*.md") if f.is_file()),
-                   key=lambda f: (f.relative_to(root).as_posix() != "SKILL.md",
-                                  f.relative_to(root).as_posix()))
     docs = []
-    for f in files:
-        try:
-            text = f.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        rel = f.relative_to(root).as_posix()
-        docs.append({"path": f"{label}/{rel}", "text": text, "source": "部署快照",
-                     "locator": f"{label}/{rel}", "historical": True})
+    for doc in current_rules(root):
+        rel = Path(doc["path"]).relative_to(root).as_posix()
+        if rel.endswith(".md"):
+            docs.append(dict(path=f"{label}/{rel}", text=doc["text"], source="部署快照",
+                             locator=f"{label}/{rel}", historical=True))
     return docs
 
 

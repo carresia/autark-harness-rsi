@@ -101,35 +101,45 @@ def apply_review(request, verdict):
     Draft202012Validator({'type': 'object', 'required': ['request_id', 'decisions'],
                           'properties': {
                               'request_id': {'const': request['request_id']},
-                              'decisions': {'type': 'array', 'items': decision}}}).validate(verdict)
+                              'decisions': {'type': 'array'}}}).validate(verdict)
     expected = {tuple(item['path']): item for item in request['items']}
     repairs = list(request['issues'])
     logger = logging.getLogger(__name__)
     for field in verdict.keys() - {'request_id', 'decisions'}:
         logger.warning('复核回复忽略额外字段 %s', field)
-    decisions = []
+    validator = Draft202012Validator(decision)
+    received = {}
+    conflicts = set()
     for index, row in enumerate(verdict['decisions']):
+        if not validator.is_valid(row) or any(type(k) not in (int, str) for k in row['path']):
+            continue
+        path = tuple(row['path'])
+        item = expected.get(path)
+        if item is None:
+            continue
         for field in row.keys() - decision['properties'].keys() - {'counterexample'}:
             logger.warning('复核回复忽略额外字段 decisions[%d].%s', index, field)
-        decisions.append({field: row[field] for field in decision['properties']})
-        if any(type(key) not in (int, str) for key in row['path']):
-            raise ValueError('复核路径仅接受字符串和整数')
-        item = expected.pop(tuple(row['path']), None)
-        if item is None:
-            raise ValueError('复核路径重复或不属于本次请求')
+        normalized = {key: row[key] for key in decision['properties']}
         if item.get('requires_counterexample'):
             alternative = row.get('counterexample')
             if not isinstance(alternative, str) or not alternative.strip():
-                decisions[-1].update(supported=False, reason='缺少较弱解释与排除依据')
-                repairs.append(dict(**item, error=decisions[-1]['reason']))
                 continue
-            decisions[-1]['counterexample'] = alternative
+            normalized['counterexample'] = alternative
+        if path in received and received[path] != normalized:
+            conflicts.add(path)
+        else:
+            received[path] = normalized
+    decisions, pending = [], []
+    for path, item in expected.items():
+        if path in conflicts or path not in received:
+            pending.append(item)
+            continue
+        row = received[path]
+        decisions.append(row)
         if not row['supported']:
             repairs.append(dict(**item, error=row['reason']))
-    if expected:
-        raise ValueError('缺少判断的复核结果')
-    return dict(request_id=request['request_id'], decisions=decisions,
-                repairs=repairs, passed=not repairs)
+    return dict(request_id=request['request_id'], decisions=decisions, pending=pending,
+                repairs=repairs, passed=not repairs and not pending)
 
 
 def score_controls(items, thresholds):

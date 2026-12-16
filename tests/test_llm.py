@@ -48,7 +48,7 @@ def test_usage_tracker_counts_tokens(tmp_path):
 def test_extract_usage_reads_total_tokens():
     from collector.llm import extract_usage
     assert extract_usage({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 23, "total_tokens": 123}}) == 123
-    assert extract_usage({"choices": []}) == 0                   # 无 usage 字段按 0
+    assert extract_usage({"choices": []}) is None  # 无用量不能视为免费
 
 
 def test_cache_invalidates_when_packet_content_changes(tmp_path):
@@ -107,3 +107,87 @@ def test_analysis_cache_still_reads_legacy_unprefixed_rows(tmp_path):
     (tmp_path / "analysis-cache.jsonl").write_text(json.dumps(
         {"hash": "h8", "prompt_fp": "stale", "response": legacy}) + "\n")
     assert "legacy" not in analyze_packet(pkt, FakeClient(OK_JSON), AnalysisCache(tmp_path))
+
+
+def test_calls_share_daily_limit_and_unknown_usage_blocks_retry(tmp_path, monkeypatch):
+    from io import BytesIO
+    from collector.llm import DeepSeekClient, LLMConfig, LLMError, UsageTracker
+    calls = []
+    def send(req, timeout):
+        calls.append(json.loads(req.data))
+        reply = {"choices": [{"message": {"content": "{}"}}]}
+        if len(calls) == 1:
+            reply["usage"] = {"total_tokens": 700}
+        return BytesIO(json.dumps(reply).encode())
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    def client(name, limit):
+        c = DeepSeekClient(LLMConfig("local-fixture", daily_token_limit=limit), UsageTracker(tmp_path / name))
+        c.daily_dir = tmp_path / "shared"
+        return c
+    a = client("a", 1000)
+    a.batch_limit = 900
+    msgs = [{"role": "user", "content": "调查"}]
+    assert a.chat(msgs) == "{}" and 0 < calls[0]["max_tokens"] < 900
+    with pytest.raises(LLMError, match="额度"):
+        client("b", 1000).chat(msgs)
+    with pytest.raises(LLMError, match="用量"):
+        client("c", 2000).chat(msgs)
+    with pytest.raises(LLMError, match="用量未知"):
+        client("d", 2000).chat(msgs)
+    assert len(calls) == 2
+    assert "local-fixture" not in (a.run / "requests.jsonl").read_text()
+
+
+def test_cache_scope_never_reuses_other_model_or_authorization(tmp_path):
+    AnalysisCache(tmp_path, scope="A").put("same", {"ok": True})
+    assert AnalysisCache(tmp_path, scope="B").get("same") is None
+    assert AnalysisCache(tmp_path, scope="A").get("same") == {"ok": True}
+
+
+def test_truncated_answer_is_billed_but_never_accepted_as_a_complete_object(tmp_path, monkeypatch):
+    from io import BytesIO
+    from collector.llm import DeepSeekClient, LLMConfig, LLMError, UsageTracker
+    def send(req, timeout):
+        request = json.loads(req.data)
+        assert request["response_format"]["type"] == "json_object"
+        assert request["max_tokens"] == 65536
+        return BytesIO(json.dumps({"choices": [{"message": {"content": "{}"}, "finish_reason": "length"}],
+                                   "usage": {"total_tokens": 46707}}).encode())
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    c = DeepSeekClient(LLMConfig("offline-key"), UsageTracker(tmp_path))
+    with pytest.raises(LLMError, match="回包不完整"):
+        c.chat([{"role": "user", "content": "请输出 JSON"}])
+    assert c.spent == 46707 == UsageTracker(tmp_path).tokens_today()
+
+
+def test_approved_reserve_reduces_capacity_without_inflating_billed_usage(tmp_path, monkeypatch):
+    from datetime import date
+    from io import BytesIO
+    from collector.llm import DeepSeekClient, LLMConfig, LLMError, UsageTracker
+    ledger = tmp_path / f"usage-{date.today()}.json"
+    ledger.write_text(json.dumps({"used": 173156, "reservations": {"unknown": 70000}}))
+    def send(req, timeout):
+        assert 0 < json.loads(req.data)["max_tokens"] < 1000
+        return BytesIO(b'{"usage":{"total_tokens":800},"choices":[{"message":{"content":"{}"}}]}')
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    c = DeepSeekClient(LLMConfig("offline-key", daily_token_limit=244156), UsageTracker(tmp_path))
+    messages = [{"role": "user", "content": "screen"}]
+    assert c.chat(messages) == "{}"
+    with pytest.raises(LLMError, match="额度"):
+        c.chat(messages)
+    assert c.sent == 1
+    assert json.loads(ledger.read_text()) == {"used": 173956, "reservations": {"unknown": 70000}}
+
+
+def test_large_request_reports_preflight_cost_without_blocking_a_smaller_case(tmp_path, monkeypatch):
+    from io import BytesIO
+    from collector.llm import DeepSeekClient, LLMConfig, LLMError, UsageTracker
+    client = DeepSeekClient(LLMConfig("offline-key"), UsageTracker(tmp_path))
+    client.batch_limit = 2000
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: BytesIO(
+        b'{"usage":{"total_tokens":200},"choices":[{"message":{"content":"{}"}}]}'))
+    with pytest.raises(LLMError, match="未发送"):
+        client.chat([dict(role="user", content="原文" * 1000)])
+    assert client.sent == client.spent == 0 and "2000" in client.blocked
+    assert client.chat([dict(role="user", content="小案")]) == "{}"
+    assert client.sent == 1 and client.blocked is None

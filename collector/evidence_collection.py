@@ -10,10 +10,11 @@ from collections import Counter
 from pathlib import Path
 
 from collector.evidence import (ARCHIVE, SNAPSHOT, WRITE_TOOLS, _action_fields, _ask_item,
-                                _dedupe, _inside, _item, _result_text)
+                                _dedupe, _inside, _item, _result_text, _evidence_id)
+from collector.collection import _SECRET, _exclude
 from collector.extract import parse_session_file
 from collector.snapshots import iter_decisions
-from collector.rules import _BASE_DIR_RE, _git, _injection_doc, _release_dir
+from collector.rules import _BASE_DIR_RE, _git, _injection_doc, _release_dir, authorized_install
 from collector.scope import encode_workdir, _parse_ts, read_session_cwd, session_first_ts
 
 CONTEXT = 3
@@ -29,6 +30,28 @@ def _relative(value):
     if not isinstance(value, str) or not value or Path(value).is_absolute() or ".." in Path(value).parts:
         raise RequestError(f"invalid relative path: {value!r}")
     return Path(value)
+
+
+def search_key(query):
+    """同一范围内的查找条件。无效请求不能借用有效请求的回执。"""
+    if isinstance(query, dict) and isinstance(query.get("purpose"), str) and query["purpose"].strip():
+        query = dict(query)
+        del query["purpose"]
+        terms = query.get("terms")
+        if isinstance(terms, list) and terms and all(isinstance(t, str) and t for t in terms):
+            query["terms"] = sorted(set(terms))
+        return "valid:" + json.dumps(query, sort_keys=True, ensure_ascii=False)
+    return "invalid:" + json.dumps(query, sort_keys=True, ensure_ascii=False)
+
+
+def new_searches(queries, seen):
+    result = []
+    for query in queries:
+        key = search_key(query)
+        if key not in seen:
+            seen.add(key)
+            result.append(query)
+    return result
 
 
 def _matcher(spec):
@@ -982,7 +1005,7 @@ def _rule_file(path):
 def _rule_tree(root):
     for file in sorted(root.rglob("*")):
         relative = file.relative_to(root)
-        if _rule_file(relative) and file.is_file() and _inside(root, file):
+        if _rule_file(relative) and file.is_file() and not file.is_symlink() and _inside(root, file):
             yield relative, file
 
 
@@ -1012,7 +1035,8 @@ def _collect_rules(pack, request, events, reads, writers, match):
     evidence, gaps, selection = (pack[k] for k in ("evidence", "gaps", "selection"))
     skills = request.get("skills", [])
     timeline = request.get("timeline_sessions", [])
-    installs = request.get("skill_installs", {})
+    installs = {} if request.get("collection_id") else request.get("skill_installs", {})
+    authorized = request.get("authorized_workdirs", request.get("workdirs", []))
     for key, entries in (("skills", skills), ("timeline_sessions", timeline)):
         if not isinstance(entries, list) or any(not isinstance(x, str) or not x for x in entries):
             raise RequestError(f"{key} must be a list of nonempty strings")
@@ -1039,6 +1063,10 @@ def _collect_rules(pack, request, events, reads, writers, match):
             original = payload["text"]
             directory = _BASE_DIR_RE.search(original)
             install = Path(directory.group(1)).expanduser() if directory else None
+            if request.get("collection_id") and install:
+                install = authorized_install(install, authorized)
+                if not install:
+                    gaps.append({"reason": "skill_install_not_authorized", "skill": skill, "session_id": sid})
             if install and install.is_absolute():
                 release = payload.get("release_id")
                 commit = re.search(r"^pev-skill-commit:[ \t]*([0-9a-f]{40,64})$", original, re.M)
@@ -1051,7 +1079,7 @@ def _collect_rules(pack, request, events, reads, writers, match):
                       "line_no": payload["line_no"], "version": "归档注入",
                       "basis": doc["locator"], "coordinate": "jsonl_line"}
             rows = original.splitlines()
-            if install and install.is_dir():
+            if request.get("collection_id") or (install and install.is_dir()):
                 evidence.append(_item("rule_injection", ARCHIVE, doc["locator"], _numbered(rows),
                                       **kwargs, verified_scope="injection"))
             else:
@@ -1071,6 +1099,8 @@ def _collect_rules(pack, request, events, reads, writers, match):
     for (skill, install, (release, commit)), bases in sorted(
             collections.items(), key=lambda pair: str(pair[0])):
         release_dir = _release_dir(install, release, skill) if release else None
+        if request.get("collection_id") and release_dir:
+            release_dir = authorized_install(release_dir, authorized)
         dated = []
         historical_version = None
         if release_dir and _inside(release_dir.parent, release_dir):
@@ -1097,6 +1127,10 @@ def _collect_rules(pack, request, events, reads, writers, match):
             gaps.append({"reason": "rule_tree_unavailable", "skill": skill, "path": str(install),
                          "basis": bases})
         for relative, source, rows in dated:
+            if any(_exclude(Path(part)) for part in relative.parts) or _SECRET.search("\n".join(rows).encode()):
+                gaps.append({"reason": "rule_file_unreadable", "path": str(relative),
+                             "detail": "sensitive_or_excluded", "skill": skill})
+                continue
             locator = f"{skill}@{version}:{source}"
             item = _item("rule", "规则文件", locator, _numbered(rows), skill=skill,
                          path=str(relative), file_source=source, version=version, basis=bases,
@@ -1237,7 +1271,7 @@ def _collect_searches(pack, searches, scans, artifacts, artifacts_root, requirem
                     skill = search.get("skill")
                     docs = {loc: rows for loc, (item, rows) in rules.items() if item["skill"] == skill}
                     source, missing = "规则文件", {"rule_tree_unavailable", "rule_file_unreadable",
-                                                     "historical_rules_unavailable"}
+                                                     "historical_rules_unavailable", "skill_install_not_authorized"}
                 else:
                     raise RequestError(f"unknown search scope: {scope!r}")
                 log["actual_scope"] = sorted(docs)
@@ -1274,34 +1308,117 @@ def _collect_searches(pack, searches, scans, artifacts, artifacts_root, requirem
             log["detail"] = str(exc)
 
 
-def collect_followup_searches(searches, request, archive_root, artifacts_root):
+def _history_search(query, request, archive_root):
+    from collector.collection import historical_collections
+
+    items, logs = [], []
+    batch = archive_root.parent
+    try:
+        if not request.get("collection_id") or request["collection_id"] != batch.name:
+            raise RequestError("当前归档未绑定采集版本")
+        if query.get("scope") not in ("session", "sessions", "reviews", "artifacts"):
+            raise RequestError("历史查档只支持会话、评审和产物")
+        cwd, = request["workdirs"]
+        if Path(cwd).name != request["project"]:
+            raise RequestError("项目与授权目录不符")
+        current = dict(query)
+        current.pop("history")
+        for prior in historical_collections(batch, cwd):
+            manifest = json.loads((prior / "manifest.json").read_bytes())
+            evidence, receipts = collect_followup_searches(
+                [current], dict(request, candidate=None, collection_id=prior.name),
+                prior / "archive", prior / "artifacts")
+            version = dict(collection_id=prior.name, collected_at=manifest["collected_at"])
+            mapping = {}
+            for row in evidence:
+                locator = f"collections/{prior.name}/{row['locator']}"
+                eid = _evidence_id(row["kind"], row["source"], locator)
+                mapping[row["id"]] = eid
+                items.append(dict(row, id=eid, locator=locator, **version))
+            for receipt in receipts:
+                logs.append(dict(receipt, request=query, **version,
+                                 evidence_ids=[mapping[e] for e in receipt.get("evidence_ids", [])]))
+        if not logs:
+            raise RequestError("本目录无可用历史版本")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logs.append(dict(request=query, status="unavailable", detail=str(exc), evidence_ids=[]))
+    return items, logs
+
+
+def collect_followup_searches(searches, request, archive_root, artifacts_root, *, scan_cache=None):
     """Execute a model's searches within the same request scope as the first pass."""
+    if any(isinstance(q, dict) and q.get("history") is True for q in searches):
+        items, logs = [], []
+        for q in searches:
+            if isinstance(q, dict) and q.get("history") is True:
+                found, receipts = _history_search(q, request, archive_root)
+            else:
+                found, receipts = collect_followup_searches([q], request, archive_root, artifacts_root)
+            items.extend(found)
+            logs.extend(receipts)
+        return items, logs
     if request.get("candidate"):
         pack = collect_candidate_evidence(dict(request, searches=searches), archive_root, artifacts_root)
     else:
         # A case without a snapshot anchor still has its authorised archive sessions.
         pack = {"selection": {}, "evidence": [], "gaps": []}
-        files = _session_files(archive_root, {Path(w) for w in request["workdirs"]}, request.get("time_range"), pack["gaps"])
-        limits = _archive_line_limits(files, request.get("time_range"))
-        scans = {sid: _session_blocks(path, pack["gaps"], limits.get(sid)) for sid, path in files.items()}
-        artifacts = {}
-        root = request.get("artifact_root")
-        project = artifacts_root / request["project"]
-        if root:
-            folder = project / _relative(root)
-            if _inside(project, folder) and _inside(artifacts_root, project):
-                for path in sorted(folder.rglob("*")):
-                    if path.suffix.lower() in TEXT_SUFFIXES and path.is_file() and _inside(folder, path):
-                        try:
-                            artifacts[path] = _file_rows(path)
-                        except (OSError, UnicodeError):
-                            pack["gaps"].append({"reason": "artifact_unreadable", "path": str(path)})
+        # 无锚点查询只读同一批快照，入口行和查找词不改变可读取的材料。
+        key = (archive_root, artifacts_root, json.dumps(
+            {k: v for k, v in request.items() if k != "entry"}, sort_keys=True))
+        cached = scan_cache.get(key) if scan_cache is not None else None
+        if cached is None:
+            files = _session_files(archive_root, {Path(w) for w in request["workdirs"]}, request.get("time_range"), pack["gaps"])
+            limits = _archive_line_limits(files, request.get("time_range"))
+            scans = {}
+            for sid, path in files.items():
+                try:
+                    scans[sid] = _session_blocks(path, pack["gaps"], limits.get(sid))
+                except (OSError, UnicodeError) as exc:
+                    pack["gaps"].append(dict(reason="archive_file_unreadable", session_id=sid, path=str(path),
+                                             detail=str(exc)))
+            artifacts = {}
+            root = request.get("artifact_root")
+            project = artifacts_root / request["project"]
+            if root:
+                folder = project / _relative(root)
+                if _inside(project, folder) and _inside(artifacts_root, project):
+                    for path in sorted(folder.rglob("*")):
+                        if path.suffix.lower() in TEXT_SUFFIXES and path.is_file() and _inside(folder, path):
+                            try:
+                                artifacts[path] = _file_rows(path)
+                            except (OSError, UnicodeError):
+                                pack["gaps"].append({"reason": "artifact_unreadable", "path": str(path)})
+            if scan_cache is not None:
+                scan_cache[key] = files, scans, artifacts, list(pack["gaps"])
+        else:
+            files, scans, artifacts, gaps = cached
+            pack["gaps"].extend(gaps)
         pack["selection"]["sessions"] = {sid: str(path) for sid, path in files.items()}
         _collect_searches(pack, searches, scans, artifacts, artifacts_root, {}, {})
         _collect_review_reads(pack, files, scans, {Path(w) for w in request["workdirs"]})
     logs = pack["selection"].get("searches")
     if logs is None:
         logs = [{"request": q, "status": "unavailable", "read_gaps": pack["gaps"]} for q in searches]
+    if request.get("collection_id") and request["collection_id"] == archive_root.parent.name:
+        manifest = json.loads((archive_root.parent / "manifest.json").read_bytes())
+        for log in logs:
+            query = log.get("request")
+            if not isinstance(query, dict):
+                continue
+            log.update(collection_id=manifest["collection"], collected_at=manifest["collected_at"])
+            is_file = query.get("scope") in ("artifacts", "requirements")
+            reasons = {"sensitive_file", "unreadable_text", "workdir_unavailable"} if is_file else {
+                "invalid_row", "sensitive_row", "outside_time_range"}
+            exclusions = [gap for gap in manifest["gaps"] if gap["reason"] in reasons
+                          and gap.get("workdir", request["workdirs"][0]) in request["workdirs"]
+                          and (not query.get("session_id") or Path(gap.get("file", "")).stem in {
+                              query["session_id"], str(query["session_id"]).removeprefix("codex-")})]
+            if query.get("scope") == "session" and log["status"] == "complete":
+                exclusions = [g for g in exclusions if "line" not in g or
+                              query.get("start_line", 1) <= g["line"] <= query.get("end_line", sys.maxsize)]
+            if exclusions and log["status"] == "complete":
+                log["status"] = "partial"
+                log["read_gaps"] = exclusions
     ids = {i for log in logs for i in log.get("evidence_ids", [])}
     return [e for e in pack["evidence"] if e["id"] in ids], logs
 
@@ -1567,6 +1684,15 @@ def _quoted_entry_context(pack, entry, path, rows, blocks, workdir, *, current_f
     earlier = [b for b in blocks if b["line_no"] < entry["line_no"] and
                (ancestors is None or rows[b["line_no"] - 1].get("uuid") in ancestors)]
     if not current_files:
+        # 用户常直接粘贴旧交付的一句，前面只有“不要”等引导语，没有引号。
+        # 只把唯一连续原文作为回查线索。是否构成错误交给审核者判断。
+        if not quotes:
+            replies = [_quote_text(b["data"]["text"]) for b in earlier
+                       if b["role"] == "assistant" and b["data"].get("type") == "text"]
+            for segment in re.split(r"[。！？：，；\n]", body):
+                literal = _quote_text(segment)
+                if len(literal) >= 10 and sum(literal in text for text in replies) == 1:
+                    quotes.append(segment)
         terms = quotes or [body]
         for review in _forwarded_reviews(entry["session_id"], rows[:entry["line_no"] - 1],
                                          lambda text: any(t and t in text for t in terms)):

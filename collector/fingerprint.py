@@ -25,8 +25,10 @@ def _tier2_git(install: Path, before_ts: Optional[str]) -> Optional[str]:
 
 def _tier3_md5(install: Path) -> str:
     parts = []
-    for f in sorted(p for p in install.rglob("*") if p.is_file() and ".git" not in p.parts):
-        digest = hashlib.md5(f.read_bytes()).hexdigest()
+    from collector.rules import current_rules
+    for doc in current_rules(install):
+        f = Path(doc["path"])
+        digest = hashlib.md5(doc["text"].encode()).hexdigest()
         parts.append(f"{f.relative_to(install)}\0{digest}")
     return hashlib.md5("\n".join(parts).encode("utf-8")).hexdigest()
 

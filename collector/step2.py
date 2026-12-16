@@ -201,6 +201,12 @@ SCOPE_FIELDS = {
 }
 
 
+COORDINATE_INSTRUCTION = (
+    '各字段逐项填写判断，每个判断附自己的引用数组。引用只填写证据编号、原会话消息行、'
+    '起始行和结束行。后两项是摘录内部的正整数行号。多条消息须指定归档消息行，'
+    '单条消息填 null。只引用出处时三个行号均填 null。代码取回原文，另行逐项复核。')
+
+
 def prompt_template(version=CURRENT_VERSION):
     if version not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
         raise ValueError('未知的提示词版本')
@@ -238,10 +244,7 @@ def prompt_template(version=CURRENT_VERSION):
                     '代码只在该坐标选中的原文中核对引语。证据不足时写“证据不足：缺什么，影响什么判断”，'
                     '可用空引用数组。不适用时说明原因并给出坐标。')
     if version >= 6:
-        parts[2] = ('各字段逐项填写判断，每个判断附自己的引用数组。引用只填写证据编号、原会话消息行、'
-                    '起始行和结束行。后两项是摘录内部的正整数行号。多条消息须指定归档消息行，'
-                    '单条消息填 null。只引用出处时三个行号均填 null。代码取回原文，另行逐项复核。'
-                    '缺证时写“证据不足：缺什么，影响什么判断”，可填空引用数组。')
+        parts[2] = COORDINATE_INSTRUCTION + '缺证时写“证据不足：缺什么，影响什么判断”，可填空引用数组。'
         parts[-2] = '本包可选坐标如下。可缩小连续行段。\n${coordinates}'
     if version >= 7:
         parts.insert(1, RULE_REQUIREMENT)
@@ -479,6 +482,11 @@ class FrozenStep2:
                         else '\n'.join(line['text'] for line in ref['lines']))
             if quote and (not quote.strip() or quote not in original):
                 issues.append(f'{coordinate} 所选原文未匹配逐字引语 {quote!r}')
+        if isinstance(statement, str):
+            mentioned = set(re.findall(r'(?<![A-Za-z0-9])E[1-9][0-9]*(?![A-Za-z0-9])', statement))
+            missing = mentioned - {r['evidence_id'] for r in refs}
+            if missing:
+                issues.append('正文证据编号未列入引用：' + '、'.join(sorted(missing)))
         order = item.get('先后引用') if version >= 8 and isinstance(item, dict) else None
         if isinstance(order, list) and len(order) == 2 and all(type(i) is int for i in order):
             if any(i < 0 or i >= len(refs) for i in order):

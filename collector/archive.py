@@ -38,6 +38,8 @@ def archive_workdir(projects_root: Path, workdir: Path, archive_root: Path,
     stats = WorkdirStats()
     dest_dir = Path(archive_root) / Path(workdir).name
     for session in sessions:
+        if session.is_symlink() or not session.resolve().is_relative_to(Path(projects_root).resolve()):
+            raise ArchiveError("归档来源越界或为链接")
         sid = session.stem
         status, nbytes = archive_file(session, dest_dir / f"{sid}.jsonl")
         if status == "new":
@@ -48,9 +50,9 @@ def archive_workdir(projects_root: Path, workdir: Path, archive_root: Path,
             stats.skipped_sessions += 1
         stats.bytes_written += nbytes
         sid_dir = session.parent / sid
-        if sid_dir.is_dir():
+        if sid_dir.is_dir() and not sid_dir.is_symlink():
             for f in sorted(sid_dir.rglob("*")):
-                if f.is_file():
+                if f.is_file() and not f.is_symlink() and f.resolve().is_relative_to(sid_dir.resolve()):
                     rel = f.relative_to(sid_dir)
                     _, n = archive_file(f, dest_dir / sid / rel)
                     stats.bytes_written += n

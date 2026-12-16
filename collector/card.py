@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-import yaml
+import sys
 
 VALID_SINCE = {"T-1", "T-7", "T-30"}
 
@@ -20,6 +20,7 @@ class Card:
     problems: List[dict] = field(default_factory=list)
     replay_runs: int = 3
     artifacts: Optional[str] = None
+    collection_id: Optional[str] = None
 
 
 def skill_names(value: str) -> list[str]:
@@ -30,7 +31,18 @@ def _expand(item: str) -> Path:
     return Path(item).expanduser()
 
 
+def target_card(targets: Path, name: str) -> Card:
+    if not name.strip() or Path(name).name != name or name in {".", ".."}:
+        raise CardError("技能名须为单个名称")
+    path = targets / f"{name}.yaml"
+    return load_card(path) if path.exists() else Card(skill=name)
+
+
 def load_card(path: Path) -> Card:
+    try:
+        import yaml
+    except ImportError as exc:
+        raise CardError(f"缺少 PyYAML，请执行 {sys.executable} -m pip install -r requirements.txt") from exc
     path = Path(path)
     if not path.is_file():
         raise CardError(f"对象卡不存在: {path}")

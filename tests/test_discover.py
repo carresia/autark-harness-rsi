@@ -565,3 +565,50 @@ def test_unknown_tracking_reference_keeps_entry_pending(tmp_path):
                             tracking_evidence={packet["hash"]: [{"id": "real", "text": "已存档"}]})
     assert result["tracking_status"] == "pending" and not result["established"]
     assert result["tracking_basis"] == [] and result["entry"]["text"] == packet["text"]
+
+
+def test_hard_delete_replay_later_consent_cannot_dismiss_earlier_error(tmp_path):
+    """回放本机脱敏回归请求，再用同一请求的事后同意单独尝试反驳。"""
+    import pytest
+    from collector.discover import _tracking_decision
+    log = (Path(__file__).resolve().parents[1] / ".data/acceptance/rsi-authorized-8ambmwmu"
+           / "runs/f37d46dde4ed4cf4bed93fa42c820569/requests.jsonl")
+    if not log.exists():
+        pytest.skip("本机未保存硬删除回归批次")
+    row = json.loads(log.read_text().splitlines()[8])
+    prompt = row["request"]["messages"][0]["content"]
+    task = json.loads(prompt.split("\n", 1)[1])
+    assert task["entry"]["line_no"] == 857
+    proposal = dict(entry=task["entry"], things=task["things"], evidence=task["selection"], hash="replay")
+    answer = row["response"]["choices"][0]["message"]["content"]
+
+    class Replay:
+        def chat(self, messages):
+            assert messages == [{"role": "user", "content": prompt}]
+            return answer
+
+    def decide(folder):
+        return _tracking_decision(proposal, task["records"], Replay(), AnalysisCache(tmp_path / folder), None, 0)
+    assert decide("original")["established"]
+    later = next(r for r in task["records"] if r.get("line_no") == 864)
+    answer = json.dumps(dict(decision="explained", refs=[later["id"]], reason="后来已接受"))
+    assert decide("counterexample")["tracking_status"] == "pending"
+
+
+def test_issue_commentary_is_not_a_user_decision(tmp_path):
+    """只有唯一逐字原话能从解释中分离。重复、改写和用户自己的括号不能被猜测替换。"""
+    from collector.discover import _tracking_decision
+
+    text = "写入失败，写入日志（只限本次），错误地说成功"
+    task = dict(hash="entry", entry=dict(text=text), things=[], evidence={})
+    def decide(issues):
+        class Client:
+            def chat(self, messages):
+                return json.dumps(dict(decision="defect", refs=["e"], issues=issues))
+        return _tracking_decision(task, [dict(id="e")], Client(), AnalysisCache(tmp_path, scope=str(issues)), None, 0)
+    raw = ["写入失败（模型说明）", "错误地说成功(解释)"]
+    answer = decide(raw)
+    assert answer["issues"] == ["写入失败", "错误地说成功"] and answer["raw_issues"] == raw
+    assert decide(["写入日志（只限本次）"])["issues"] == ["写入日志（只限本次）"]
+    for issues in (["写入（说明）"], ["写入日志（另一次）"], ["改写（说明）"], ["写入失败", "写入失败（说明）"]):
+        assert decide(issues)["tracking_status"] == "pending"

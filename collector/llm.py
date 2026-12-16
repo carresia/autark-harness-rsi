@@ -3,6 +3,8 @@
 配置文件是程序的一部分：仓库根 `config.yaml`（gitignore，key 由用户自填；模板见 config.example.yaml）。
 """
 import hashlib
+import fcntl
+from tempfile import NamedTemporaryFile
 import json
 import os
 import urllib.error
@@ -77,42 +79,116 @@ class UsageTracker:
         self.path.write_text(json.dumps({"date": self.today, "tokens": self._tokens}))
 
 
-def extract_usage(data: dict) -> int:
-    """从 chat/completions 响应取 total_tokens；无 usage 字段按 0（调用失败的请求本就不计数）。"""
-    usage = data.get("usage")
-    if isinstance(usage, dict):
-        try:
-            return int(usage.get("total_tokens", 0))
-        except (TypeError, ValueError):
-            return 0
-    return 0
+def extract_usage(data: dict) -> Optional[int]:
+    usage = data.get("usage") if isinstance(data, dict) else None
+    n = usage.get("total_tokens") if isinstance(usage, dict) else None
+    return n if type(n) is int and n > 0 else None
 
 
 class DeepSeekClient:
     def __init__(self, config: LLMConfig, usage: Optional[UsageTracker] = None):
         self.config = config
         self.usage = usage
+        self.batch_limit = None
+        self.spent = 0
+        self.sent = 0
+        self.unknown_usage = False
+        self.blocked = None
+        self.case_id = None
+        self.run = usage.path.parent if usage else None
+        self.daily_dir = self.run
+        self.failure = None
 
     def chat(self, messages: List[dict]) -> str:
-        body = json.dumps({"model": self.config.model, "messages": messages},
-                          ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.config.base_url.rstrip('/')}/chat/completions", data=body,
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.config.api_key}"})
-        try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            raise LLMError(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from e
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as e:
-            raise LLMError(f"网络/响应错误: {e}") from e
-        if self.usage is not None:
-            self.usage.record_tokens(extract_usage(data))
-        try:
-            return data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as e:
-            raise LLMError(f"响应结构异常: {json.dumps(data, ensure_ascii=False)[:300]}") from e
+        from collector.collection import _SECRET
+        self.blocked = None
+        if not self.run or not self.daily_dir:
+            raise LLMError("未指定调用记录目录")
+        if self.failure:
+            raise LLMError(self.failure)
+        if not any("json" in m["content"].lower() for m in messages):
+            messages = [{"role": "system", "content": "请仅返回一个 JSON 对象。"}, *messages]
+        request = {"model": self.config.model, "messages": messages,
+                   "response_format": {"type": "json_object"}}
+        encoded = json.dumps(request, ensure_ascii=False).encode()
+        if self.config.api_key.encode() in encoded or _SECRET.search(encoded):
+            raise LLMError("请求包含疑似凭据，已阻止发送")
+        self.daily_dir.mkdir(parents=True, exist_ok=True)
+        # 单机各运行目录共享日账。先落盘预留，再发送；进程中断后保留未结记录。
+        with (self.daily_dir / "usage.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            day = datetime.now().date().isoformat()
+            ledger = self.daily_dir / f"usage-{day}.json"
+            state = json.loads(ledger.read_text()) if ledger.exists() else {"used": 0}
+            if state.get("pending"):
+                self.failure = "上一请求用量未知，核对日账后再试"
+                raise LLMError(self.failure)
+            reserved = sum(state.get("reservations", {}).values())
+            remaining = self.config.daily_token_limit - state["used"] - reserved
+            if self.batch_limit is not None:
+                remaining = min(remaining, self.batch_limit - self.spent)
+            # 以 UTF-8 字节数保守预留输入，外加消息包装开销。
+            output = min(65536, remaining - len(encoded) - 256)
+            if output <= 0:
+                self.blocked = (f"剩余额度 {remaining} token，本次输入按字节保守预留 {len(encoded) + 256} token，"
+                                "未发送，未计费")
+                raise LLMError(self.blocked)
+            request["max_tokens"] = output
+            record = dict(started=datetime.now().astimezone().isoformat(), case_id=self.case_id,
+                          request=request, service=self.config.base_url)
+            def save():
+                with NamedTemporaryFile(mode="w", dir=self.daily_dir, delete=False) as tmp:
+                    json.dump(state, tmp)
+                Path(tmp.name).replace(ledger)
+            state["pending"] = dict(started=record["started"], run=self.run.name, reserved=len(encoded) + 256 + output)
+            save()
+            try:
+                req = urllib.request.Request(
+                    f"{self.config.base_url.rstrip('/')}/chat/completions",
+                    data=json.dumps(request, ensure_ascii=False).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.config.api_key}"})
+                self.sent += 1
+                self.unknown_usage = True
+                with urllib.request.urlopen(req, timeout=120) as response:
+                    data = json.loads(response.read())
+                used = extract_usage(data)
+                record.update(response=data, tokens=used)
+                if used is None:
+                    raise LLMError("回包缺少有效用量")
+                self.unknown_usage = False
+                state["used"] += used
+                self.spent += used
+                del state["pending"]
+                save()
+                self.usage.record_tokens(used)
+                if used > remaining:
+                    raise LLMError("实际消耗超出预留，停止本批")
+                if data["choices"][0].get("finish_reason") == "length":
+                    raise LLMError("模型输出达到上限，回包不完整")
+                content = data["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise LLMError("响应正文无效")
+                return content
+            except (LLMError, OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                self.failure = str(exc) if isinstance(exc, LLMError) else f"模型请求失败（{type(exc).__name__}）"
+                if isinstance(exc, urllib.error.HTTPError):
+                    self.failure = f"模型请求失败（HTTP {exc.code}）"
+                    record["http_status"] = exc.code
+                    # 服务端可能回显输入。只在本地记录脱敏后的结构化诊断。
+                    try:
+                        error = json.loads(exc.read(8192))["error"]
+                        if isinstance(error, dict):
+                            record["diagnostic"] = {
+                                k: _SECRET.sub(b"[redacted]", str(error[k]).encode()).decode()[:240]
+                                for k in ("type", "code", "message") if error.get(k)}
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+                record["error"] = self.failure
+                raise LLMError(self.failure) from exc
+            finally:
+                record["ended"] = datetime.now().astimezone().isoformat()
+                with (self.run / "requests.jsonl").open("a") as log:
+                    log.write(json.dumps(record, ensure_ascii=False).replace(self.config.api_key, "[已隐藏]") + "\n")
 
 
 class AnalysisCache:
@@ -126,7 +202,8 @@ class AnalysisCache:
     提示词都不匹配（不会误命中旧版本的回答）。
     """
 
-    def __init__(self, data_dir: Path, filename: str = "analysis-cache.jsonl"):
+    def __init__(self, data_dir: Path, filename: str = "analysis-cache.jsonl", *, scope=""):
+        self.scope = scope
         self.path = data_dir / filename
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._index: dict = {}          # hash -> {"prompt_fp": str, "response": dict}
@@ -136,7 +213,7 @@ class AnalysisCache:
                     row = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
-                if isinstance(row, dict) and "hash" in row:
+                if isinstance(row, dict) and "hash" in row and row.get("scope", "") == scope:
                     self._index[row["hash"]] = {
                         "prompt_fp": row.get("prompt_fp"), "response": row.get("response")}
 
@@ -160,7 +237,7 @@ class AnalysisCache:
         fp = self.fingerprint(prompt)
         self._index[packet_hash] = {"prompt_fp": fp, "response": response}
         with self.path.open("a") as f:
-            f.write(json.dumps({"hash": packet_hash, "prompt_fp": fp, "response": response},
+            f.write(json.dumps({"scope": self.scope, "hash": packet_hash, "prompt_fp": fp, "response": response},
                                ensure_ascii=False) + "\n")
 
 

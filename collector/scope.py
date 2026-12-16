@@ -129,6 +129,8 @@ def read_session_cwd(path: Path) -> Optional[str]:
 def discover_workdirs(projects_root: Path, skill: str) -> List[Path]:
     targets = set(skill_names(skill))
     found: List[Path] = []
+    if not Path(projects_root).is_dir():
+        return []
     for d in sorted(Path(projects_root).iterdir()):
         if not d.is_dir():
             continue

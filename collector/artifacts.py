@@ -9,6 +9,10 @@ class SnapshotError(Exception):
 
 def snapshot_artifacts(workdir: Path, artifacts_root: str, dest_root: Path) -> str:
     src = Path(workdir) / artifacts_root
+    if Path(artifacts_root).is_absolute() or ".." in Path(artifacts_root).parts or not Path(artifacts_root).parts:
+        raise SnapshotError("快照源须为工作目录内的子目录")
+    if not src.resolve().is_relative_to(Path(workdir).resolve()) or src.is_symlink():
+        raise SnapshotError("快照源越界或为链接")
     if not src.is_dir():
         return "跳过: 不存在"
     # 保留 artifacts 根目录名（.pev），与客户仓内相对路径一致，P1 提取零换算
@@ -18,6 +22,6 @@ def snapshot_artifacts(workdir: Path, artifacts_root: str, dest_root: Path) -> s
         raise SnapshotError(f"快照目标越界，拒绝删除/写入: {dest}")
     if dest.exists():
         shutil.rmtree(dest)
-    shutil.copytree(src, dest)
+    shutil.copytree(src, dest, ignore=lambda base, names: [n for n in names if (Path(base) / n).is_symlink()])
     n = sum(1 for f in dest.rglob("*") if f.is_file())
     return f"ok: {n} 文件"

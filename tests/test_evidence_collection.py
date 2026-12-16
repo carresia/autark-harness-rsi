@@ -935,3 +935,15 @@ def test_review_reads_follow_only_the_paired_agent(corpus, case):
     else:
         assert not reads
         assert any(g["reason"].startswith("review_read_") for g in pack["gaps"])
+
+
+def test_pasted_requirement_without_quotes_finds_original_delivery_before_explanation(tmp_path):
+    from collector.evidence_collection import collect_packet_context
+    path = make_session(tmp_path / "projects", tmp_path / "target", "s")
+    add_assistant(path, [dict(type="text", text="已交付。清空后仍保留少量**索引信息**，防止重放。")])
+    add_user_typed(path, "为什么有这个功能？")
+    add_assistant(path, [dict(type="text", text="这是在解释之前的选择。")])
+    add_user_typed(path, "不要：清空后仍保留少量索引信息，这个功能太复杂。")
+    pkt = dict(line_no=6, evidence={})
+    collect_packet_context([pkt], path)
+    assert any(e["kind"] == "quoted_reply" and e["line_no"] == 3 for e in pkt["collector_evidence"])

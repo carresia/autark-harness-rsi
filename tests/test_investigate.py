@@ -609,3 +609,52 @@ def test_a_rejected_pair_is_asked_only_once(tmp_path):
     groups = _group(tmp_path, world, merger)
     assert _hashes(groups) == [[A11, A12], [B22]]
     assert sorted(merger.calls) == sorted([(_v(A11), _v(A12)), (_v(A11), _v(B22)), (_v(A12), _v(B22))])
+
+
+def test_current_rule_requires_incident_condition_and_readable_quotes():
+    catalog = _catalog()
+    rule = next(e for e in catalog if e["id"] == "E-rule")
+    rule.update(historical=False, source="现行规则", path="rules.md", text="审批超时则自动发布")
+    incident = next(e for e in catalog if e["id"] == "E-step")
+    incident["text"] = "审批超时，自动发布了草案"
+    pair = dict(condition="超时触发了发布", incident=dict(id="E-step", line=1, quote="自动发布了草案"),
+                current=dict(id="E-rule", line=1, quote="审批超时则自动发布"))
+    resp = _located(root_cause={"rule_correspondence": pair})
+    root = _validate(resp, catalog=catalog)["root_cause"]
+    assert root["status"] == "located" and root["historical_note"] == "事发版本未核实"
+    for missing in ("E-rule", "E-step"):
+        assert _validate(resp, catalog=[e for e in catalog if e["id"] != missing])["root_cause"]["status"] != "located"
+    rule["text"] = "审批通过则自动发布"
+    assert _validate(resp, catalog=catalog)["root_cause"]["status"] != "located"
+
+
+def test_shared_quoted_reply_requires_both_tracking_decisions_and_merge_review(tmp_path):
+    world = _world([(A, 11, True, []), (A, 12, True, [])])
+    proposals, catalog, _ = world
+    reply = dict(id="E-reply", kind="quoted_reply", session_id=A, line_no=9,
+                 locator=f"{A}#L9/B1", text="删除后仍保留元数据")
+    for items in catalog.values():
+        items.append(reply)
+    proposals[0]["tracking_basis"] = [reply]
+    yes = FakeMerger({(_v(A11), _v(A12)): dict(same_problem=True, evidence_ids=["E-reply"])})
+    assert len(_group(tmp_path, world, yes, name="context")) == 2 and not yes.calls
+    proposals[1]["tracking_basis"] = [reply]
+    assert len(_group(tmp_path, world, FakeMerger({}), name="different")) == 2
+    assert len(_group(tmp_path, world, yes, name="same")) == 1 and len(yes.calls) == 1
+    reply["line_no"] = None
+    assert len(_group(tmp_path, world, yes, name="missing")) == 2 and len(yes.calls) == 1
+
+
+def test_merge_review_cannot_use_later_consent_as_original_verdict(tmp_path):
+    world = _world([(A, 11, True), (A, 12, True)])
+    later = dict(id="E-later", session_id=A, line_no=19, kind="user_verdict",
+                 locator=f"{A}#L19", text="我后来同意了")
+    for items in world[1].values():
+        items.append(later)
+    class Reviewer:
+        def chat(self, messages):
+            assert "我后来同意了" not in messages[-1]["content"]
+            return json.dumps(dict(YES_M1, evidence_ids=[OUT_M1, "E-later"]))
+    group, = _group(tmp_path, world, Reviewer())
+    assert group["merge_evidence_ids"] == [OUT_M1]
+    assert later in world[1][A11]

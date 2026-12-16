@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from collector.dossier import build_case
 from collector.step2 import FrozenStep2, REVIEW, FIRST
 
@@ -292,8 +294,8 @@ def test_independent_review_returns_only_wrong_adjacent_line(tmp_path):
     rows = [dict(path=i['path'], supported=i['path'] != wrong,
                  reason='所选行只谈播放' if i['path'] == wrong else '判断与材料或缺口一致')
             for i in request['items']]
-    with pytest.raises(ValueError, match='缺少判断'):
-        apply_review(request, dict(request_id=request['request_id'], decisions=rows[:-1]))
+    partial = apply_review(request, dict(request_id=request['request_id'], decisions=rows[:-1]))
+    assert partial['pending'] == request['items'][-1:]
     verdict = tmp_path/'verdict.json'
     verdict.write_text(json.dumps(dict(request_id=request['request_id'], decisions=rows)))
     assert main(['review', '--run', str(run), '--decisions', str(verdict)]) == 1
@@ -370,8 +372,7 @@ def test_review_ignores_extra_fields_without_overriding_a_rejection(caplog):
     assert not checked['passed'] and checked['decisions'] == [row]
     assert 'decisions[0].kind' in caplog.text and '额外字段 passed' in caplog.text
     for invalid in [dict(row, supported='false'), dict(row, reason=' '), {'path': [], 'kind': '完整性'}]:
-        with pytest.raises(ValidationError):
-            apply_review(request, dict(verdict, decisions=[invalid]))
+        assert apply_review(request, dict(verdict, decisions=[invalid]))["pending"] == request["items"]
 
 
 def test_trial_thresholds_are_inclusive_and_both_classes_need_samples(tmp_path, capsys):
@@ -436,5 +437,214 @@ def test_positive_review_without_required_counterexample_returns_only_that_claim
         dict(path=['许可', 0], requires_counterexample=True), dict(path=['记载', 0])])
     decisions = [dict(path=item['path'], supported=True, reason='核对原文') for item in request['items']]
     review = apply_review(request, dict(request_id='r', decisions=decisions))
-    assert not review['passed'] and [r['path'] for r in review['repairs']] == [['许可', 0]]
-    assert [r['supported'] for r in review['decisions']] == [False, True]
+    assert not review['passed'] and [r['path'] for r in review['pending']] == [['许可', 0]]
+    assert [r['supported'] for r in review['decisions']] == [True]
+
+
+def test_review_retries_only_missing_or_conflicting_paths():
+    from collector.step2_review import apply_review
+    from jsonschema import ValidationError
+    import pytest
+    request = dict(request_id="batch", items=[dict(path=[k]) for k in "ABC"], issues=[])
+    rows = [dict(path=[k], reason="原文相符", supported=True) for k in "ABC"]
+    for extra, pending in [
+        ([dict(rows[0], path=["D"])], []),
+        ([dict(rows[0], supported="true")], []),
+        ([rows[1]], []),
+        ([dict(rows[1], reason="理由不同")], ["B"]),
+    ]:
+        result = apply_review(request, dict(request_id="batch", decisions=rows + extra))
+        assert [i["path"][0] for i in result["pending"]] == pending
+        assert len(result["decisions"]) == 3 - len(pending)
+    for incomplete in (rows[:2], [*rows[:2], dict(rows[2], supported="true")]):
+        result = apply_review(request, dict(request_id="batch", decisions=incomplete))
+        assert result["decisions"] == rows[:2] and result["pending"] == request["items"][2:]
+    with pytest.raises(ValidationError):
+        apply_review(request, dict(request_id="other", decisions=rows))
+
+
+@pytest.mark.parametrize("wrong_path", [None, ["answers", "问题一", 0], ["answers", "问题一"]])
+def test_production_revision_keeps_accepted_neighbor_and_appends_missing_answer(wrong_path):
+    from collector.production_report import audit_facts
+    q1, q2 = "问题一", "问题二"
+    citation = {"证据编号": "E1", "原会话消息行": None, "起始行": 1, "结束行": 1}
+
+    def claim(text):
+        return {"判断": text, "性质": "事实", "execution_stage": "无关", "引用": [citation]}
+
+    evidence = [dict(id="original", 证据编号="E1", locator="s#L4", text="原话")]
+    draft = {"answers": {q1: [claim("A"), claim("B")], q2: [claim("D")]},
+             "timeline": [], "verdicts": [], "decision_sources": [], "searches": []}
+    facts = dict(task={"evidence": evidence, "subjects": ["原问题"]}, answer=draft,
+                 found=[], followup={"results": []})
+    requests = []
+
+    def ask(role, prompt):
+        request = json.loads(prompt)
+        requests.append((role, request))
+        if role == "facts-revision":
+            assert request["full_answer"] == draft
+            assert request["original_request"]["evidence"] == evidence
+            if wrong_path is None:
+                fixes = {"替换整项": claim("修正 B"), "追加一条": claim("补答 C")}
+                return dict(version=request["version"], patches=[
+                    dict(repair_id=row["repair_id"], value=fixes[row["operation"]])
+                    for row in reversed(request["repairs"])])
+            return dict(version=request["version"], patches=[
+                dict(path=["answers", q1, 1], value=claim("修正 B")),
+                dict(path=wrong_path or ["answers", q2], value=claim("补答 C"))])
+        first = len(requests) == 1
+        return dict(request_id=request["request_id"], decisions=[
+            dict(path=r["path"], supported=not (first and r["path"] in (
+                ["answers", q1, 1], ["answers", q2])), reason="逐条核对") for r in request["items"]])
+
+    result = audit_facts(facts, evidence, ask)
+    if wrong_path:
+        assert "stopped" in result and "answer" not in result
+        return
+    assert result["answer"]["answers"] == {q1: [claim("A"), claim("修正 B")], q2: [claim("D"), claim("补答 C")]}
+    assert ["answers", q1, 0] not in [r["path"] for r in requests[-1][1]["items"]]
+
+
+def test_deletion_review_keeps_supported_fact_and_gap_and_rechecks_coverage():
+    from pathlib import Path
+    import pytest
+    from collector.production_report import audit_facts
+    repo = Path(__file__).resolve().parents[1]
+    session = repo / ".data/archive/mechunit-memory/13d2408b-f972-4288-a7ac-1851c959e014.jsonl"
+    downstream = repo / ".data/artifacts/mechunit-memory/.pev/prd-2026-11-28/api/output/README.md"
+    if not session.is_file() or not downstream.is_file():
+        pytest.skip("缺少硬删除案原始会话或下游快照")
+    src = session.read_text().splitlines()
+    quote = json.loads(src[863])["message"]["content"][0]["content"]
+    note = next(s for s in downstream.read_text().splitlines() if "未再" in s and "复审" in s)
+    evidence = [dict(id="ruling", 证据编号="E1", locator=session.stem+"#L864", text=quote),
+                dict(id="downstream", 证据编号="E2", locator=downstream.name, text=note)]
+    def claim(text, eid, kind="事实"):
+        return {"判断": text, "性质": kind, "execution_stage": "无关", "引用": [
+            {"证据编号": eid, "原会话消息行": None, "起始行": 1, "结束行": 1}]}
+
+    question = "用户同意什么方案？评审是否执行，是否获得免审许可？"
+    answers = [claim("用户同意十分钟方案", "E1"), claim("用户曾授权跳过本轮评审", "E1"),
+               claim("下游记录模块改动未再复审", "E2"),
+               claim("已查裁决原文，仅能确认方案，缺少本轮免审授权", "E1", "具体缺口")]
+    answer = dict(answers={"许可与执行": answers}, timeline=[], verdicts=[], decision_sources=[],
+                  entry_answers=[dict(question=question, claims=[["许可与执行", i] for i in (0, 2, 3)])])
+    facts = dict(task=dict(subjects=[dict(entry=question)], evidence=evidence), answer=answer,
+                 found=[], followup={"results": []})
+    requests = []
+    def reviewer(role, prompt):
+        req = json.loads(prompt)
+        requests.append([r["path"] for r in req["items"]])
+        return dict(request_id=req["request_id"], decisions=[dict(path=r["path"],
+            supported=r["path"] != ["answers", "许可与执行", 1], reason="按裁决原话核对许可范围")
+            for r in req["items"]])
+    result = audit_facts(facts, evidence, reviewer)
+    assert requests[1] == [["answers", "许可与执行"], ["entry_answers", 0], ["entry_answers"]]
+    assert len(requests) == 2
+    kept = result["answer"]["answers"]["许可与执行"]
+    assert kept == [answers[i] for i in (0, 2, 3)]
+    assert result["answer"]["entry_answers"][0]["claims"] == [["许可与执行", i] for i in range(3)]
+    assert answers[1]["判断"] not in json.dumps(result, ensure_ascii=False)
+    # 评分单独读取对照文档，撰写者和复核者只见归档原文。
+    reference = (repo / "docs/2026-12-06-rsi-oracle-p1-deletion-flow-draft.md").read_text()
+    assert "d3/d4" in reference and "未再独立复审" in reference
+
+
+def test_v9_review_accepts_valid_paths_and_scores_labels_separately():
+    from pathlib import Path
+    import pytest
+    from collector.step2_review import apply_review, score_controls
+    experiments = Path(__file__).resolve().parents[1] / ".data/experiments"
+    run = experiments / "p1-step2-v9-lbD3cauM/live-approved"
+    labels = experiments / "independent-audit-qG3JgZ/v9-initial-scores.json"
+    if not run.exists() or not labels.exists():
+        pytest.skip("本机缺少第九版回放或评分样本")
+    request, response = [json.loads((run / f).read_text()) for f in
+                         ("initial-review-request.txt", "initial-review-answer.txt")]
+    result = apply_review(request, response)
+    assert (len(request["items"]), len(response["decisions"])) == (122, 123)
+    assert len(result["decisions"]) == 121 and len(result["pending"]) == 1
+    score = score_controls(json.loads(labels.read_text())["items"],
+                           {"min_rejection_rate_pct": 95, "min_retention_rate_pct": 90})
+    assert score["metrics"]["rejection"]["correct"] == 0
+    assert score["metrics"]["retention"]["correct"] == 3
+
+
+def test_design_document_cannot_serve_as_a_run_receipt():
+    from collector.production_report import _fact_items
+    evidence = [dict(id="doc", 证据编号="E1", kind="artifact", source="产物快照",
+                     locator="spec.md:4", text="设计要求执行")]
+    citation = {"证据编号": "E1", "原会话消息行": None, "起始行": 1, "结束行": 1}
+    claims = [{"判断": "软件已经执行", "性质": "事实", "引用": [citation], "execution_evidence": ["E1"]},
+              {"判断": "缺接口材料，无法确认执行", "性质": "具体缺口", "引用": [citation]}]
+    facts = dict(task={"evidence": evidence}, answer=dict(answers={"执行情况": claims}, timeline=[],
+                 verdicts=[], decision_sources=[]))
+    items, issues = _fact_items(facts, evidence)
+    assert [i["path"] for i in issues] == [["answers", "执行情况", 0]]
+    assert ["answers", "执行情况", 1] in [i["path"] for i in items]
+
+
+def test_joint_draft_maps_evidence_without_asking_writer_to_translate_archive_ids():
+    from collector.production_report import draft_facts, _fact_items
+    common = dict(session_id="s", line_no=699, locator="s#L699", text="提交设计\n当次免审")
+    catalog = [dict(common, id="archive-user", kind="user_statement"),
+               dict(common, id="archive-entry", kind="entry")]
+    calls = []
+
+    def write(role, prompt):
+        calls.append(role)
+        task = json.loads(prompt)
+        example = task["evidence"][0]["可选引用"]
+        assert example == {"证据编号": "E1", "原会话消息行": None, "起始行": 1, "结束行": 2}
+        assert set(example) == set(task["coordinate_schema"]["required"])
+        refs = ["E1#L1-L2", {"coordinate_id": "E2", "起始行": 2, "结束行": 2}, example]
+        answers = {q: [dict(判断="当次免审", 性质="事实", execution_stage="无关", 引用=[refs[i % 3]])]
+                   for i, q in enumerate(task["questions"])}
+        return dict(timeline=[dict(evidence_id="E2", actor="用户", action="提交设计")],
+                    verdicts=[dict(evidence_id="E2", change="设计", requirement="免审",
+                                   quote="当次免审", state="有效")],
+                    decision_sources=["E1"], answers=answers, searches=[],
+                    entry_answers=[dict(question="当次免审", claims=[[next(iter(answers)), 0]])])
+
+    facts = draft_facts([dict(entry="当次免审")], catalog, write, None)
+    assert calls == ["facts"]
+    answer = facts["answer"]
+    assert answer["timeline"][0]["evidence_id"] == "archive-entry"
+    assert answer["decision_sources"] == ["archive-user"]
+    assert answer["verdicts"][0]["evidence_id"] == "archive-user"
+    assert answer["verdicts"][0]["superseded_by"] is None
+    assert not _fact_items(facts, catalog)[1]
+    # 转换坐标不能截断越界行段，也不能把相同原话的多个候选擅自归为一条裁决。
+    catalog.append(dict(common, id="another", kind="user_verdict"))
+    facts = draft_facts([dict(entry="当次免审")], catalog, write, None)
+    next(iter(facts["answer"]["answers"].values()))[0]["引用"][0]["结束行"] = 3
+    errors = _fact_items(facts, catalog)[1]
+    assert [e["path"][0] for e in errors] == ["answers", "verdicts"]
+
+
+def test_revision_numbers_own_paths_and_legacy_conversion_cannot_change_accepted_neighbors():
+    from collector.production_report import _revision_values
+    row = dict(evidence_id="E17", actor="用户", action="提交设计")
+    answer = dict(timeline=[row], answers={"问题": [{"判断": "甲"}, {"判断": "乙"}]})
+    issues = [dict(path=["timeline", 0]), dict(path=["answers", "问题", 0]),
+              dict(path=["answers", "问题", 1])]
+    fixed = dict(row, evidence_id="archive")
+    claims = [{"判断": "修正甲"}, {"判断": "修正乙"}]
+
+    def merge(patches, version="v", allowed=issues):
+        return _revision_values(answer, allowed, dict(version=version, patches=patches), "v")
+
+    numbered = [dict(repair_id=i, value=v) for i, v in enumerate([fixed, *claims])]
+    old = [dict(path=["timeline", 0, "evidence_id"], value="archive"),
+           dict(path=["answers", "问题"], value=claims)]
+    assert merge(old) == merge(numbered[::-1])
+    assert merge(old)[("timeline", 0)] == fixed
+    for patches in (numbered[:-1], numbered + numbered[:1], [dict(repair_id=True, value=fixed), *numbered[1:]],
+                    [dict(repair_id=0, path=["timeline", 0], value=fixed), *numbered[1:]]):
+        with pytest.raises(ValueError):
+            merge(patches)
+    with pytest.raises(ValueError):
+        merge(old, allowed=issues[:-1])
+    with pytest.raises(ValueError):
+        merge(numbered, version="stale")

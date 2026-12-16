@@ -14,11 +14,12 @@ from collector.evidence import is_behavior_candidate
 
 MERGE_PREFIX = "merge"
 # 能支持“同一个问题”的证据种类；验收与夸赞说明的是修正之后的事，不能拿来并案
-MERGE_KINDS = ("user_verdict", "error_output", "generation_action", "skill_step", "skill_rule")
+MERGE_OUTPUTS = ("error_output", "quoted_reply")
+MERGE_KINDS = ("user_verdict", *MERGE_OUTPUTS, "generation_action", "skill_step", "skill_rule")
 # 并案提示词：每一对候选都要问一次模型，必须小。只看裁决、错误产出的位置和动作的概要。
-_VIEW_ORDER = {"user_verdict": 0, "error_output": 1, "skill_step": 2,
+_VIEW_ORDER = {"user_verdict": 0, "quoted_reply": 1, "error_output": 1, "skill_step": 2,
                "generation_action": 3, "skill_rule": 4}
-_VIEW_TEXT_CAP = {"user_verdict": 1_200, "error_output": 600, "skill_step": 300,
+_VIEW_TEXT_CAP = {"user_verdict": 1_200, "quoted_reply": 600, "error_output": 600, "skill_step": 300,
                   "generation_action": 300, "skill_rule": 150}
 _VIEW_DEFAULT_CAP = 300
 _LOCATED_LINE_RE = re.compile(r":\d+$")      # 错误产出的定位以 “:行号” 结尾 = 已定位到行
@@ -32,7 +33,7 @@ MERGE_PROMPT = """你是"个人 skill 进化平台"的并案审核员。下面�
 
 【判定规则】
 - same_problem：两条纠偏针对同一个错误产出或同一个错误行为才为 true。只是出自同一个会话、触碰同一批文档、提到同一个模块，但说的不是同一个错，不算。
-- evidence_ids：支持"同一个问题"的证据编号，必须逐字来自下面的目录。其中必须至少有一条是两边目录里都出现、并且定位到行（定位以“:行号”结尾）的错误产出——同一个编号在甲乙两边的目录里都有才算。只各引一条用户裁决，或者两边只是选中了同一份文档，都不算。拿不出这样的证据就不要并案。
+- evidence_ids：支持"同一个问题"的证据编号，必须逐字来自下面的目录。其中必须至少有一条是两边目录里都出现、并且定位到行的错误产出（文件的 error_output 或会话中被双方纠正的同一段 quoted_reply）——同一个编号在甲乙两边的目录里都有才算。只各引一条用户裁决，或者两边只是选中了同一份文档，都不算。拿不出这样的证据就不要并案。
 - reason：一两句话说明依据。
 
 【甲方证据目录】
@@ -164,7 +165,7 @@ def _accepted_ids(resp: Optional[dict], ids_a: set, ids_b: set, kinds: Dict[str,
     asked = [i for i in asked if isinstance(i, str)] if isinstance(asked, list) else []
     valid = [i for i in dict.fromkeys(asked)
              if (i in ids_a or i in ids_b) and kinds.get(i) in MERGE_KINDS and i not in unlocated]
-    if not any(kinds.get(i) == "error_output" and i in ids_a and i in ids_b for i in valid):
+    if not any(kinds.get(i) in MERGE_OUTPUTS and i in ids_a and i in ids_b for i in valid):
         return None
     if not (set(valid) & ids_a and set(valid) & ids_b):
         return None
@@ -192,22 +193,38 @@ def group_same_problem(proposals: List[dict], packets: List[dict], graph: dict,
     """
     info = {p.get("hash"): p for p in packets or []}
     order = sorted(proposals or [], key=lambda p: _order_key(p, info))
-    views = {h: _merge_view(items) for h, items in (evidence_by_hash or {}).items()}
+    # 上下文里出现过同一段话不足以并案。两条纠偏都须用它作为立案依据。
+    cited = {p["hash"]: {e["id"] for e in p.get("tracking_basis", [])} for p in order}
+    entries = {p["hash"]: p.get("entry") or p for p in order}
+    views = {}
     kinds: Dict[str, str] = {}
     unlocated: set = set()
     ids_by_hash: Dict[str, set] = {}
     located_outputs: Dict[str, set] = {}
     for h, items in (evidence_by_hash or {}).items():
-        ids_by_hash[h] = {item.get("id") for item in items}
+        entry = entries.get(h, {})
+        # 并案只判断当时纠正的错误。后续同意、修订和执行仍保留在完整调查目录。
+        if entry.get("session_id") and type(entry.get("line_no")) is int:
+            items = [e for e in items if not (
+                e.get("session_id") == entry["session_id"] and type(e.get("line_no")) is int
+                and e["line_no"] > entry["line_no"])]
+        items = [e for e in items if e.get("kind") != "quoted_reply" or (
+            e.get("id") in cited.get(h, set()) and e.get("session_id")
+            and type(e.get("line_no")) is int and e["line_no"] > 0 and e.get("text"))]
+        views[h] = _merge_view(items)
+        ids_by_hash[h] = {item.get("id") for item in items if f"[{item.get('id')}]" in views[h]}
         for item in items:
             kinds[item.get("id")] = item.get("kind")
             if (item.get("kind") == "error_output" and item.get("line") is None
                     and not _LOCATED_LINE_RE.search(str(item.get("locator") or ""))):
                 unlocated.add(item.get("id"))
         located_outputs[h] = {i for i in ids_by_hash[h]
-                              if kinds.get(i) == "error_output" and i not in unlocated}
+                              if kinds.get(i) in MERGE_OUTPUTS and i not in unlocated}
 
     def shares(h1: str, h2: str) -> bool:
+        # 不用整句共享的证据重新合并已经拆开的独立问题。
+        if info.get(h1, {}).get("focus") or info.get(h2, {}).get("focus"):
+            return False
         return bool(located_outputs.get(h1) and located_outputs.get(h2)
                     and located_outputs[h1] & located_outputs[h2])
 
@@ -362,6 +379,29 @@ def _strings(raw) -> List[str]:
     return [x for x in raw if isinstance(x, str) and x.strip()] if isinstance(raw, list) else []
 
 
+def verified_rule_correspondence(pair, by_id, rule_ids):
+    """回读两处引文；两处是否证明同一致错条件由独立因果审核判断。"""
+    if not isinstance(pair, dict) or not isinstance(pair.get("condition"), str) or not pair["condition"].strip():
+        return None
+    for key in ("incident", "current"):
+        ref = pair.get(key)
+        if not isinstance(ref, dict) or not isinstance(ref.get("id"), str):
+            return None
+        item = by_id.get(ref["id"])
+        if not item or not isinstance(ref.get("quote"), str) or not ref["quote"].strip():
+            return None
+        if key == "current":
+            if ref["id"] not in rule_ids or item.get("source") != "现行规则" or not item.get("path"):
+                return None
+        elif item.get("source") != "归档会话" or not item.get("session_id") or not item.get("line_no"):
+            return None
+        rows = item["text"].splitlines()
+        n = ref.get("line")
+        if type(n) is not int or not 1 <= n <= len(rows) or ref["quote"] not in rows[n-1]:
+            return None
+    return pair
+
+
 def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> dict:
     """把模型的调查结果规范化成固定结构，并由代码限定 root_cause.status（FR-D7）。
 
@@ -424,7 +464,11 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
     step = chain["step_evidence_id"]
     historical_rules = [i for i in chain["rule_evidence_ids"]
                         if by_id[i].get("historical") is True]
-    if chain["rule_evidence_ids"] and not historical_rules:
+    correspondence = verified_rule_correspondence(root.get("rule_correspondence"), by_id, chain["rule_evidence_ids"])
+    verified = set(historical_rules)
+    if correspondence:
+        verified.add(correspondence["current"]["id"])
+    if set(chain["rule_evidence_ids"]) - verified:
         gaps.append("规则证据不是事发版本的内容，不能用来定位根因"
                     + ("（只有当前文件指纹，拿不到事发版本的规则内容）" if fp.get("tier") == 3 else ""))
 
@@ -456,7 +500,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
 
     # 5. 状态：代码按链条完整度封顶，再与模型给出的状态取低者
     complete = (bool(final) and all(chain[field] for field, _, _ in _CHAIN)
-                and bool(historical_rules) and not gaps and not blocking_missing)
+                and bool(historical_rules or correspondence) and not gaps and not blocking_missing)
     if not final or not (chain["action_evidence_ids"] or step or chain["rule_evidence_ids"]):
         code = "unresolved"           # 只能确认用户裁决（和错误产出或行为）
     else:
@@ -494,6 +538,7 @@ def validate_investigation(response, catalog: List[dict], fingerprint: dict) -> 
             "action_evidence_ids": chain["action_evidence_ids"],
             "step_evidence_id": step,
             "rule_evidence_ids": chain["rule_evidence_ids"],
+            **({"rule_correspondence": correspondence, "historical_note": "事发版本未核实"} if correspondence else {}),
             "explanation": explanation,
             "missing_evidence": missing,
         },
@@ -523,6 +568,7 @@ terms 是“任一词命中”。不要用“skill”“写入”等通用词搜
 范围只选 requirements、artifacts、reviews、skill、session、sessions。仅线索确实跨会话时用 sessions。
 每项给 scope、purpose、basis_ids，另给 terms 或 regex；指定会话行段时可省检索词。
 scope 为 session 时给 session_id；为 skill 时给 skill。依据只引用下方真实编号。
+artifacts、session、sessions、reviews 可加 history=true 检索授权目录历史采集版本，快照仅证明采集时内容。
 只输出一个 JSON 对象，有待查项时形如 {"searches":[{"scope":"…","terms":["…"],"purpose":"…","basis_ids":["…"]}]}。
 已有充分证据，或缺口无法用现有归档解决时，输出 {"searches":[],"reason":"给出已有证据编号或指出无法取得的材料"}。
 这里不输出 root_cause、时间线或最终报告。
@@ -531,7 +577,7 @@ scope 为 session 时给 session_id；为 skill 时给 skill。依据只引用�
 
 
 def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, client, cache, usage,
-                      token_limit: int = 5_000_000, stats=None, search_archive=None, subjects=()) -> dict:
+                      token_limit: int = 5_000_000, stats=None, search_archive=None, subjects=(), fact_context=None) -> dict:
     """对一个问题的证据目录做一次根因调查并校验。结果另含组内最高 severity，供严重问题通知使用。
 
     调用没发出去（超当日限额）或失败时，返回未定位的调查结果，补证清单里写明原因，不抛异常。
@@ -555,7 +601,17 @@ def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, clien
         followup = {"requests": searches, "results": receipts, "added_evidence_ids": [e["id"] for e in added],
                     "reason": (plan or {}).get("reason") or
                               ("未收到有效查档计划" if not isinstance(searches, list) else "")}
-    prompt = render_investigation_prompt(catalog)
+    if fact_context is None:
+        prompt = render_investigation_prompt(catalog)
+    else:
+        from .production_report import approved_context, _empty_context
+        prompt = """你是根因调查员。基于已审单项裁决和事实，对照错误产出或行为、生成动作、执行步骤及事发规则，核实因果与其他可能解释。
+只用证据目录原 id 引用根因链。不得把同一原话中已取代或未确定的要求当作授权。逐条核对规则版本。无法定位时说明具体缺环。
+cause_category 从 wrong_rule、conflicting_or_ambiguous_rule、missing_constraint、not_followed 中选择，无法确定填 null。
+只返回一个 JSON 对象。status 取 located、partial、unresolved。explanation 说明原因和替代解释的排查依据。模板如下
+{"title":"…","problem":"…","cause_category":null,"root_cause":{"status":"unresolved","output_evidence_ids":[],"action_evidence_ids":[],"step_evidence_id":null,"rule_evidence_ids":[],"explanation":"","missing_evidence":[]},"new_facts":[]}
+【证据目录】
+""" + "\n".join(f"[{e['id']}] {e['kind']} {e['证据编号']}" for e in fact_context["audit"]["evidence"] if not _empty_context(e))
     if subjects:
         prompt += "\n【本案入口与调查对象】\n" + json.dumps(subjects, ensure_ascii=False)
     if followup is not None:
@@ -564,8 +620,28 @@ def investigate_group(group: dict, catalog: List[dict], fingerprint: dict, clien
                     ensure_ascii=False) + "\n【补查命中原文】\n" + render_archive_context(found) +
                    "\n现在给最终调查结果。逐项说明哪些出处支持判断。用户问句不能直接当作已生效裁决；"
                    "零命中只适用于实际完整读取的范围。部分读取、范围不可用、版本未核实，须保留相应缺口。")
+    if fact_context is not None:
+        prompt += ("\n新增事实须列在 new_facts 数组，每项用 判断、引用、性质 和联合撰写相同的坐标，供独立事实审核。每条标注 execution_stage（无关、意图、尝试、成功、内容变更）。成功或内容变更须用 execution_evidence 给出所引用的成功回执短编号，内容变更须另列 changed_artifacts 精确路径及正文依据。事发版本未核实时，可提供 root_cause.rule_correspondence。condition 解释致错条件"
+                   "与因果关系，incident 和 current 分别引用事发日志和现行规则，各给 id、正文行 line、原话 quote。")
+        prompt += "\n【已审核事实及依据】\n" + json.dumps(approved_context(fact_context["audit"]), ensure_ascii=False)
+        prompt += "\n【补查执行结果】\n" + json.dumps(fact_context["followup"], ensure_ascii=False)
     resp = _chat_json(INVESTIGATION_PREFIX, prompt, client, cache, usage, token_limit, stats, INVESTIGATION_PREFIX)
+    if fact_context is not None and (resp is None or not isinstance(resp.get("root_cause"), dict)):
+        return {"stopped": "根因撰写未取得有效回包或额度已耗尽"}
+    if fact_context is not None and resp is not None:
+        approved = fact_context["audit"]["answer"]
+        effective = {r["evidence_id"] for r in approved["verdicts"] if r["state"] == "有效"}
+        # 只有独立审核通过的用户陈述才用作有效裁决。逐项取代关系另存于案卷。
+        for item in catalog:
+            if item["id"] in effective and item["kind"] == "user_statement":
+                item["kind"] = "user_verdict"
+        resp = dict(resp, final_verdict_evidence_ids=sorted(effective), superseded_verdicts=[],
+                    timeline_evidence_ids=[r["evidence_id"] for r in approved["timeline"]])
     result = validate_investigation(resp, catalog, fingerprint)
+    if fact_context is not None:
+        result["final_decision_ids"] = [r["decision_id"] for r in approved["verdicts"] if r["state"] == "有效"]
+    if resp and "new_facts" in resp:
+        result["new_facts"] = resp["new_facts"]
     if followup is not None:
         result["followup"] = followup
     known = [s for s in (group.get("severities") if isinstance(group, dict) else None) or []

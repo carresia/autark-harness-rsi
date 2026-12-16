@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS events (
     dedupe_key TEXT NOT NULL,
     ts TEXT,
     payload TEXT NOT NULL,
-    PRIMARY KEY (kind, session_id, dedupe_key)
+    project TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (project, kind, session_id, dedupe_key)
 )
 """
 
@@ -19,17 +20,25 @@ CREATE TABLE IF NOT EXISTS events (
 def init_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
-    conn.execute(_SCHEMA)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(_SCHEMA)
+        if "project" not in {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
+            conn.execute("ALTER TABLE events RENAME TO events_legacy")
+            conn.execute(_SCHEMA)
+            conn.execute("INSERT INTO events(kind,session_id,dedupe_key,ts,payload) "
+                         "SELECT kind,session_id,dedupe_key,ts,payload FROM events_legacy")
+            conn.execute("DROP TABLE events_legacy")
     conn.commit()
     return conn
 
 
-def insert_events(conn: sqlite3.Connection, events: List[dict]) -> int:
+def insert_events(conn: sqlite3.Connection, events: List[dict], *, project: str = "") -> int:
     rows = [(e["kind"], e["session_id"], e["dedupe_key"], e.get("ts"),
-             json.dumps(e.get("payload", {}), ensure_ascii=False)) for e in events]
+             json.dumps(e.get("payload", {}), ensure_ascii=False), project) for e in events]
     cur = conn.executemany(
-        "INSERT OR IGNORE INTO events (kind, session_id, dedupe_key, ts, payload) "
-        "VALUES (?, ?, ?, ?, ?)", rows)
+        "INSERT OR IGNORE INTO events (kind, session_id, dedupe_key, ts, payload, project) "
+        "VALUES (?, ?, ?, ?, ?, ?)", rows)
     conn.commit()
     return cur.rowcount
 

@@ -54,7 +54,7 @@ def _round_has_tool_use(lines_by_no: Dict[int, dict], lo: int, hi: int) -> bool:
     return False
 
 
-def collect_behavior_events(session_path: Path, typed_lines: List[int], corr_line: int) -> List[dict]:
+def collect_behavior_events(session_path: Path, typed_lines: List[int], corr_line: Optional[int]) -> List[dict]:
     """质疑之前助手做了什么：结构化事件，带归档行号，正文不截断。
 
     回看范围：从紧邻的上一回合起往前，直到看到有工具调用的回合或到达会话开头。
@@ -62,20 +62,20 @@ def collect_behavior_events(session_path: Path, typed_lines: List[int], corr_lin
     line_no、ts；tool_use 另带 tool / tool_use_id / input，tool_result 另带 tool_use_id / is_error / text。
     corr_line 是会话第一条发言时返回空表。
     """
-    earlier = sorted(t for t in typed_lines if t < corr_line)
+    earlier = sorted(t for t in typed_lines if corr_line is None or t < corr_line)
     if not earlier:
         return []
     lines_by_no: Dict[int, dict] = {}
     with session_path.open(encoding="utf-8", errors="replace") as fh:
         for i, raw in enumerate(fh, 1):
-            if i > corr_line:
+            if corr_line is not None and i > corr_line:
                 break
             try:
                 lines_by_no[i] = json.loads(raw)
             except (json.JSONDecodeError, ValueError):
                 lines_by_no[i] = None
 
-    bounds = earlier + [corr_line]       # 回合 = (上一条用户发言行号, 下一条用户发言或 corr_line]
+    bounds = earlier + [corr_line or len(lines_by_no) + 1]       # 回合 = (上一条用户发言行号, 下一条用户发言或 corr_line]
     start_idx = len(bounds) - 2
     while start_idx >= 0:
         if _round_has_tool_use(lines_by_no, bounds[start_idx], bounds[start_idx + 1]) or start_idx == 0:
@@ -139,7 +139,7 @@ def _inside(artifacts_base: Path, f: Path) -> bool:
 
 
 def resolve_snapshot_anchor(artifacts_base: Path, rel: str,
-                            project: Optional[str] = None) -> Optional[Path]:
+                            project: Optional[str] = None, authorized_projects=None) -> Optional[Path]:
     """把一个路径字面量解析成快照内的文件；解析不出或分不清返回 None，绝不读快照外文件。
 
     三原则（评审 I-1/I-2/I-5）：
@@ -160,15 +160,17 @@ def resolve_snapshot_anchor(artifacts_base: Path, rel: str,
     if not base.is_dir():
         return None
     projs = sorted(p for p in base.iterdir() if p.is_dir())
+    if authorized_projects is not None:
+        projs = [p for p in projs if p.name in authorized_projects and not p.is_symlink()]
     hit = _pick([(p.name, p / rel) for p in projs
-                 if (p / rel).is_file() and _inside(base, p / rel)], project)
+                 if (p / rel).is_file() and _inside(p, p / rel)], project)
     if hit or any((p / rel).is_file() for p in projs):
         return hit
     needle = "/" + rel
     suffixed = []
     for p in projs:
         suffixed += [(p.name, f) for f in p.rglob("*")
-                     if f.is_file() and str(f).endswith(needle) and _inside(base, f)]
+                     if f.is_file() and str(f).endswith(needle) and _inside(p, f)]
     return _pick(suffixed, project)
 
 
@@ -180,7 +182,7 @@ def _display_path(artifacts_base: Path, f: Path) -> str:
 
 
 def read_snapshot_lines(artifacts_base: Path, rel: str, line,
-                        project: Optional[str] = None) -> Optional[dict]:
+                        project: Optional[str] = None, authorized_projects=None) -> Optional[dict]:
     """读快照里某个锚点行的上下文。文件解析不出或行号越界返回 None。
 
     返回 {"path": 快照内相对路径（含档名）, "file": Path, "line": 行号, "text": 带行号上下文, "total_lines"}。
@@ -191,7 +193,7 @@ def read_snapshot_lines(artifacts_base: Path, rel: str, line,
         return None
     if isinstance(line, bool):
         return None
-    f = resolve_snapshot_anchor(artifacts_base, rel, project)
+    f = resolve_snapshot_anchor(artifacts_base, rel, project, authorized_projects)
     if f is None:
         return None
     try:
@@ -321,7 +323,7 @@ def _error_output_items(packet: dict, base: Optional[Path], project: Optional[st
     sid = packet.get("session_id")
 
     def add_line(rel, line, note, basis) -> None:
-        got = read_snapshot_lines(base, rel, line, project=project) if base is not None else None
+        got = read_snapshot_lines(base, rel, line, project=project, authorized_projects=packet.get("authorized_projects")) if base is not None else None
         if got is None or (got["path"], got["line"]) in located_lines:
             return
         located_lines.add((got["path"], got["line"]))
@@ -462,10 +464,37 @@ def build_packet_evidence(packet: dict, events: List[dict], rules: List[dict],
     items += [_ask_item(ask) for ask in packet.get("asks") or []]
     items += _error_output_items(packet, base, packet.get("project"))
     items += _behavior_items(packet, mine)
+    if packet.get("response_events"):
+        # 纠偏后的答复与操作是核查修改结果的依据，不得当作事前已有的授权。
+        response = dict(packet, behavior_events=packet["response_events"])
+        items.extend(dict(e, after_entry=True) for e in _behavior_items(response, []))
+    if "authorized_projects" in packet and packet["authorized_projects"] is not None:
+        for ev in mine:
+            source = ev["payload"]
+            if ev["kind"] == "user.ask_answer" and source["line_no"] > corr_line:
+                items.append(_ask_item(ev))
+            if ev["kind"] == "user.typed" and source["line_no"] != corr_line:
+                line = source["line_no"]
+                items.append(_item("user_statement", ARCHIVE, f"{sid}#L{line}", source["text"],
+                                   session_id=sid, line_no=line, ts=ev.get("ts")))
     items += _feedback_items(mine, corr_line)
     items += _rule_items(rules, events)
     items.extend(packet.get("collector_evidence", []))
     return _dedupe(items)
+
+
+def other_session_statements(events, session_id):
+    """同一授权目录的其他会话只提供用户原话，由审核者判断与本案的关系。"""
+    for event in events:
+        sid = event["session_id"]
+        if sid == session_id:
+            continue
+        if event["kind"] == "user.ask_answer":
+            yield _ask_item(event)
+        elif event["kind"] == "user.typed":
+            line = event["payload"]["line_no"]
+            yield _item("user_statement", ARCHIVE, f"{sid}#L{line}", event["payload"]["text"],
+                        session_id=sid, line_no=line, ts=event.get("ts"))
 
 
 def build_evidence_catalog(group: dict, packets: List[dict], events: List[dict], rules: List[dict],

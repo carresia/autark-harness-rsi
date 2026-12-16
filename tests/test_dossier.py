@@ -46,6 +46,39 @@ def _build(tmp_path, investigation=None, case_id="case-001", project="proj-a", c
            target_skill=None):
     catalog = _case_catalog() if catalog is None else catalog
     inv = investigation or _investigation(catalog)
+    root = inv["root_cause"]
+    from collector.production_report import _fact_items, _numbered, _normalize_answer, _version
+    from collector.step2 import CURRENT_VERSION, questions_for
+    verdict = next(e for e in catalog if e["kind"] == "user_verdict" and
+                   e["id"] in inv["final_verdict_evidence_ids"]) if inv["final_verdict_evidence_ids"] else None
+    if verdict and verdict.get("id") == "E-later":
+        evidence = [_numbered(e, i) for i, e in enumerate(catalog, 1)]
+        selected = next(e for e in evidence if e["id"] == verdict["id"])
+        questions = questions_for(CURRENT_VERSION)
+        claim = {"判断": verdict["text"], "引用": [selected["可选引用"]], "性质": "事实", "execution_stage": "无关"}
+        answer = dict(answers={q: [claim] for q in questions},
+                      timeline=[dict(evidence_id=verdict["id"], actor="用户", action="确认方案")],
+                      verdicts=[dict(evidence_id=verdict["id"], quote=verdict["text"], state="有效",
+                                     superseded_by=None, change="方案", requirement=verdict["text"])],
+                      decision_sources=[verdict["id"]],
+                      entry_answers=[dict(question=verdict["text"], claims=[[next(iter(questions)), 0]])])
+        _normalize_answer(answer, evidence)
+        items, issues = _fact_items(dict(task=dict(evidence=evidence, subjects=[dict(entry=verdict["text"])]),
+                                         answer=answer), catalog)
+        assert not issues
+        inv.update(entry=dict(project=project, session_id=S, line_no=60, text=verdict["text"]),
+                   timeline=[dict(answer["timeline"][0], timestamp=verdict["ts"], locator=verdict["locator"])],
+                   verdicts=[dict(answer["verdicts"][0], locator=verdict["locator"])],
+                   final_decision_ids=[answer["verdicts"][0]["decision_id"]], decision_sources=[verdict],
+                   step2=dict(answer=answer, evidence=evidence,
+                              accepted=[dict(i, supported=True, reason="逐项核对原话") for i in items]),
+                   cause_review={"decisions": [dict(path=["root_cause", "explanation"],
+                       supported=True, statement=root["explanation"], reason="因果关系与原文一致",
+                       references={k: v for k, v in root.items() if "evidence_id" in k})]})
+        inv["step2"]["version"] = inv["cause_review"]["fact_version"] = _version([answer, evidence])
+        inv["cause_review"]["decisions"].extend(
+            dict(path=[k], statement=inv[k], supported=True, reason="依据相符")
+            for k in ("title", "problem", "cause_category") if inv.get(k))
     out = build_case(case_id, project, inv, catalog, FP_GIT, SELECTION, tmp_path / "cases",
                      target_skill=target_skill)
     return out, json.loads((out / "case.json").read_text(encoding="utf-8")), \
@@ -295,7 +328,7 @@ def test_root_cause_section_lists_each_link_with_its_evidence(tmp_path):
     assert "（缺）" not in rc
     # 调查起因里被取代的早期决定要标明，不能读起来像仍然有效的要求
     origin = report[report.index("## 调查起因"):report.index("## 调查经过")]
-    assert "已被后来的裁决取代" in origin
+    assert "已被后来的裁决 `E-later` 取代" in origin
 
 
 def test_report_shows_cited_evidence_in_full_and_the_rest_compactly(tmp_path):
@@ -345,9 +378,8 @@ def test_located_missing_constraint_case_is_p2_eligible_and_shows_the_step_note(
     assert [c["case_id"] for c in p2_eligible_cases(tmp_path / "cases")] == ["case-001"]
 
 
-def test_case_involving_another_skill_is_marked_and_not_released_to_p2(tmp_path):
-    # 对象卡是 test-skill。案卷里有会话调用了别的 skill：报告和总目录要标出来，P2 入口不放行——
-    # P2 只进化对象卡上的 skill，别的 skill 的问题不能混进它的补丁池
+def test_case_involving_another_skill_keeps_scope_visible_and_reaches_p2(tmp_path):
+    # 其他技能参与调查时，报告保留技能名，收件仍按相同证据条件判断。
     catalog = _case_catalog() + [
         {"id": "E-inv-other", "kind": "skill_step", "source": "归档会话", "locator": f"{B}#L3",
          "text": "调用 skill：product-manager", "session_id": B, "line_no": 3,
@@ -355,10 +387,10 @@ def test_case_involving_another_skill_is_marked_and_not_released_to_p2(tmp_path)
     out, case, report = _build(tmp_path, catalog=catalog, target_skill="test-skill")
     assert case["target_skill"] == "test-skill" and case["skills"] == ["product-manager"]
     index_path = write_case_index([case], tmp_path / "cases")
-    assert "涉及其他 skill（不进入 P2）：product-manager" in index_path.read_text(encoding="utf-8")
-    assert "可进入 P2 的 0 案" in index_path.read_text(encoding="utf-8")
-    assert p2_eligible_cases(tmp_path / "cases") == []
-    assert "product-manager" in report and "不进入 P2" in report
+    assert "涉及其他 skill：product-manager" in index_path.read_text(encoding="utf-8")
+    assert "可进入 P2 的 1 案" in index_path.read_text(encoding="utf-8")
+    assert [c["case_id"] for c in p2_eligible_cases(tmp_path / "cases")] == ["case-001"]
+    assert "product-manager" in report and "不进入 P2" not in report
     # 只调用了对象卡 skill 的案卷照常放行
     _, own, _ = _build(tmp_path, case_id="case-own", catalog=_case_catalog(), target_skill="test-skill")
     assert own["skills"] == []                       # 这个目录里没有记录 skill 调用
@@ -377,3 +409,164 @@ def test_located_case_reaches_p2_across_skill_boundary(tmp_path):
     assert case["root_cause"]["status"] == "located"
     write_case_index([case], tmp_path / "cases")
     assert [item["case_id"] for item in p2_eligible_cases(tmp_path / "cases")] == [case["case_id"]]
+    catalog.append(dict(catalog[-1], id="E-own", skill="test-skill", locator=f"{B}#L4"))
+    _, case, _ = _build(tmp_path, catalog=catalog, target_skill="test-skill")
+    write_case_index([case], tmp_path / "cases")
+    assert set(p2_eligible_cases(tmp_path / "cases")[0]["skills"]) == {"test-skill", "peer"}
+
+
+def test_legacy_case_with_complete_chain_requires_review_before_p2(tmp_path):
+    out, case, _ = _build(tmp_path)
+    del case["cause_review"]
+    (out / "case.json").write_text(json.dumps(case))
+    write_case_index([case], tmp_path / "cases")
+    assert p2_eligible_cases(tmp_path / "cases") == []
+
+
+def test_current_rule_pair_needs_its_own_independent_review_to_reach_p2(tmp_path):
+    catalog = _case_catalog()
+    rule = next(e for e in catalog if e["id"] == "E-rule")
+    rule.update(historical=False, source="现行规则", path="rules.md", text="审批超时则自动发布")
+    incident = next(e for e in catalog if e["id"] == "E-step")
+    incident["text"] = "审批超时，自动发布了草案"
+    pair = dict(condition="超时触发发布", incident=dict(id="E-step", line=1, quote="自动发布了草案"),
+                current=dict(id="E-rule", line=1, quote="审批超时则自动发布"))
+    inv = _investigation(catalog, _located(root_cause={"rule_correspondence": pair}))
+    folder, case, _ = _build(tmp_path, investigation=inv, catalog=catalog)
+    assert case["root_cause"]["historical_note"] == "事发版本未核实"
+    root = tmp_path / "cases"
+    write_case_index([case], root)
+    assert not p2_eligible_cases(root)
+    case["cause_review"]["decisions"].append(dict(path=["root_cause", "rule_correspondence"],
+                                                 supported=True, statement=pair, reason="同一致错条件"))
+    # 复审决定和因果解释须在同一次发布中出现，不能手改已发布记录。
+    inv["cause_review"] = case["cause_review"]
+    build_case(case["case_id"], case["project"], inv, catalog, FP_GIT, SELECTION, root)
+    write_case_index([case], root)
+    assert [c["case_id"] for c in p2_eligible_cases(root)] == [case["case_id"]]
+    case["cause_review"]["decisions"][-1]["supported"] = False
+    (folder / "case.json").write_text(json.dumps(case))
+    assert not p2_eligible_cases(root)
+
+
+def test_published_version_survives_interruption_and_detects_poisoned_index(tmp_path):
+    # 新报告和案卷已经写完但未切换总目录，用户仍能完整读取上一版。收件不能混读。
+    from collector.dossier import indexed_cases, published_report
+    root = tmp_path / "cases"
+    _, original, report = _build(tmp_path)
+    index = write_case_index([original], root)
+    path = tmp_path / published_report(original)
+    _, changed, _ = _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    assert indexed_cases(root) == [original] and path.read_text() == report
+    assert not p2_eligible_cases(root)
+    write_case_index([changed], root)
+    assert indexed_cases(root) == [changed] and path.read_text() == report
+    assert (tmp_path / published_report(changed)).is_file()
+    write_case_index([_build(tmp_path)[1]], root)
+    assert p2_eligible_cases(root)
+    index.write_text(index.read_text().replace("已定位", "未定位"))
+    assert not p2_eligible_cases(root)
+
+
+def test_receipt_requires_complete_reviews_and_every_rule(tmp_path):
+    from copy import deepcopy
+    from collector.dossier import _chain_intact
+    _, original, _ = _build(tmp_path)
+    assert _chain_intact(original)
+    for mutate in (lambda c: c.pop("delivery"),
+                   lambda c: c["step2"].update(accepted=[{"path": ["完整性"]}]),
+                   lambda c: c["step2"]["accepted"][0].update(supported=False),
+                   lambda c: c["step2"]["accepted"].pop(),
+                   lambda c: c["step2"]["evidence"][0].update(text="新版本"),
+                   lambda c: c["cause_review"].update(fact_version="另一版"),
+                   lambda c: c["cause_review"]["decisions"].pop(),
+                   lambda c: c.update(verdicts=[]),
+                   lambda c: c.update(final_decision_ids=[]),
+                   lambda c: c.update(decision_sources=[{"id": "不存在"}])):
+        case = deepcopy(original)
+        mutate(case)
+        assert not _chain_intact(case)
+    # 历史规则不能为另一条未核实的现行规则作担保。因果审核引用清单也同步纳入该规则。
+    case = deepcopy(original)
+    case["evidence"].append(dict(case["evidence"][0], id="current", historical=False))
+    case["root_cause"]["rule_evidence_ids"].append("current")
+    case["cause_review"]["decisions"][0]["references"]["rule_evidence_ids"].append("current")
+    assert not _chain_intact(case)
+
+
+def test_duplicate_and_stale_return_cannot_be_resolved_by_hits(tmp_path):
+    import pytest
+    from collector.dossier import pending_returns, return_case_to_p1, resolved_return_keys
+    folder, case, _ = _build(tmp_path)
+    root = tmp_path / "cases"
+    write_case_index([case], root)
+    one = dict(scope="session", session_id=S, terms=["原话"], purpose="争议前")
+    two = dict(one, terms=["新意见"], purpose="争议后")
+    args = (root, case["project"], case["case_id"], "授权", "是否同意？")
+    with pytest.raises(ValueError):
+        return_case_to_p1(*args, [one, dict(one, purpose="重复一侧")])
+    key = return_case_to_p1(*args, [one, two])
+    assert not p2_eligible_cases(root)
+    assert "退回问题尚未复核" in (root / "index.md").read_text()
+    task = pending_returns(folder)[key]
+    receipts = [dict(request=q, evidence_ids=["E-earlier"], hit_count=1, status="complete") for q in (one, two)]
+    audit = dict(accepted=[dict(path=["resolved_returns", key], supported=True, references=receipts,
+                                statement=dict(question=args[-1], resolved=True))])
+    task["receipts"] = receipts
+    assert not resolved_return_keys({key: task}, audit, case["evidence"])
+    receipts[1]["evidence_ids"] = ["E-later"]
+    assert resolved_return_keys({key: task}, audit, case["evidence"]) == [key]
+    _build(tmp_path, investigation=_investigation(_case_catalog(), _partial_response()))
+    stale = pending_returns(folder)[key]
+    assert not stale["version_matches"]
+    assert not resolved_return_keys({key: dict(stale, receipts=receipts)}, audit, case["evidence"])
+
+
+def test_new_causal_premise_survives_reopen_and_is_required_for_receipt(tmp_path):
+    from collector.dossier import _chain_intact
+    from collector.production_report import audit_cause
+    catalog = _case_catalog()
+    inv = _investigation(catalog)
+    _build(tmp_path, investigation=inv, catalog=catalog)
+    inv["new_facts"] = [dict(判断="归档记录了规则原文", 性质="事实", execution_stage="无关",
+                             引用=[inv["step2"]["evidence"][0]["可选引用"]])]
+
+    def approve(role, prompt):
+        request = json.loads(prompt)
+        return dict(request_id=request["request_id"], decisions=[
+            dict(path=item["path"], reason="归档原文支持", supported=True) for item in request["items"]])
+
+    inv["cause_review"] = audit_cause(inv, inv["step2"], catalog, approve)
+    folder = build_case("case-001", "proj-a", inv, catalog, FP_GIT, SELECTION, tmp_path / "cases")
+    reopened = json.loads((folder / "case.json").read_text())
+    assert "归档记录了规则原文" in (folder / "report.md").read_text()
+    assert _chain_intact(reopened)
+    del reopened["new_facts_review"]
+    assert not _chain_intact(reopened)
+
+
+def test_collection_bound_case_cannot_outlive_or_switch_its_evidence(tmp_path):
+    from hashlib import sha256
+    from collector.dossier import published_report
+    folder = tmp_path / "collections" / ("1" * 32)
+    session = folder / "archive" / "proj-a" / (S + ".jsonl")
+    session.parent.mkdir(parents=True)
+    text = next(row["text"] for row in _case_catalog() if row["id"] == "E-later")
+    session.write_text("{}\n" * 59 + json.dumps(dict(type="user", origin=dict(kind="human"),
+                                                   message=dict(role="user", content=text))))
+    manifest = dict(collection=folder.name, skill="test", workdirs=["/authorized/proj-a"],
+                    files={session.relative_to(folder).as_posix(): sha256(session.read_bytes()).hexdigest()})
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    catalog = _case_catalog()
+    investigation = _investigation(catalog)
+    _build(tmp_path, investigation=investigation, catalog=catalog)
+    investigation.update(workdir=manifest["workdirs"][0], collection_id=folder.name,
+                         entries=[investigation["entry"]])
+    root = tmp_path / "cases"
+    out = build_case("bound", "proj-a", investigation, catalog, FP_GIT, SELECTION, root)
+    case = json.loads((out / "case.json").read_text())
+    write_case_index([case], root)
+    assert p2_eligible_cases(root) == [case]
+    session.write_text("替换内容")
+    assert not p2_eligible_cases(root)
+    assert (tmp_path / published_report(case)).is_file()
